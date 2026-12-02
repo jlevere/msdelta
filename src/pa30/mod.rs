@@ -488,6 +488,35 @@ mod tests {
     }
 
     #[test]
+    fn apply_rejects_cli4_managed_file_types() {
+        let case = managed_native_corpus_dir().join("cli-const-string");
+        let source = std::fs::read(case.join("source.dll")).unwrap();
+        let original = std::fs::read(case.join("delta.pa30")).unwrap();
+        let parsed = parse(&original).unwrap();
+        assert_eq!(
+            apply(&source, &original).unwrap(),
+            std::fs::read(case.join("target.dll")).unwrap()
+        );
+
+        for file_type in [0x10, 0x20, 0x40, 0x80] {
+            let mut writer = crate::bitstream::BitWriter::new();
+            writer.write_i64(parsed.header.file_type_set | file_type);
+            writer.write_i64(file_type);
+            writer.write_i64(parsed.header.flags);
+            writer.write_i64(parsed.header.target_size);
+            writer.write_i64(i64::from(parsed.header.hash_alg_id));
+            writer.write_buffer(&parsed.header.target_hash);
+            writer.write_buffer(&parsed.preprocess);
+            writer.write_buffer(&parsed.patch_data);
+            let mut delta = original[..header::BITSTREAM_OFFSET].to_vec();
+            delta.extend(writer.finish());
+            assert!(
+                matches!(apply(&source, &delta), Err(Error::Unsupported(reason)) if reason.contains("CLI4"))
+            );
+        }
+    }
+
+    #[test]
     fn apply_smallest_fixture() {
         let data = std::fs::read(
             PathBuf::from(FIXTURES_DIR).join(

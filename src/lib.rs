@@ -1,8 +1,7 @@
 //! Pure-Rust encoder and decoder for Microsoft's MSDelta binary patch format.
 //!
-//! Supports PA30, PA31, and PA19 delta formats, the DCM wrapper used for
-//! Windows component manifests, and all associated compression codecs
-//! (PseudoLzx, BsDiff, LZX, LZMS).
+//! Reads and writes PA30 and PA31 deltas and handles the DCM manifest wrapper.
+//! PA19 decoding is partial.
 //!
 //! # Quick start
 //!
@@ -46,9 +45,7 @@ pub enum Error {
     HashTooLarge { size: usize, max: usize },
     #[error("malformed stream: {0}")]
     Malformed(&'static str),
-    /// The delta requires a PE transform this crate does not yet faithfully
-    /// implement. Returned up front instead of silently producing wrong bytes
-    /// (which would only surface as a late hash mismatch). See TODO.md.
+    /// The delta requires an unsupported transform.
     #[error("unsupported transform: {0}")]
     Unsupported(&'static str),
     #[error("target hash mismatch (expected {expected}, got {got})")]

@@ -1,9 +1,6 @@
 //! `msdelta` command-line interface.
 //!
-//! A thin wrapper over the `msdelta` library: read and write Microsoft MSDelta
-//! (PA30/PA31/PA19) binary patches, including the DCM wrapper used for Windows
-//! component manifests. Gated behind the `cli` feature so library-only
-//! consumers can drop the clap/anyhow dependencies.
+//! The optional `cli` feature adds file and standard-stream I/O to the library.
 
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -16,10 +13,9 @@ use msdelta::pa30::{self, Codec, CreateOptions, FileType, FormatVersion};
 use msdelta::pa30::{HASH_ALG_MD5, HASH_ALG_NONE, HASH_ALG_SHA256};
 use msdelta::{dcm, pa19};
 
-/// Read and write Microsoft MSDelta (PA30/PA31/PA19) binary patches.
+/// Create and apply PA30/PA31 deltas and decompress Windows manifests.
 ///
-/// Deltas are detected automatically: a DCM-wrapped Windows manifest, a raw
-/// PA30/PA31 delta, or a legacy PA19 patch all work without extra flags.
+/// Input detection also recognizes legacy PA19 patches. PA19 decoding is partial.
 #[derive(Debug, Parser)]
 #[command(name = "msdelta", version, about, long_about = None)]
 #[command(arg_required_else_help = true, propagate_version = true)]

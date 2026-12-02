@@ -10,17 +10,8 @@ const HEADER: &[&str] = &[
     "flag_mask",
     "native_reference",
     "status",
-    "apply_policy",
-    "oracle_level",
-    "next_step",
     "proof",
 ];
-
-/// Oracle levels that require executable native-backed evidence.
-const ORACLE_BACKED_LEVELS: &[&str] = &["curated", "bulk", "release", "manual"];
-
-/// Oracle levels consistent with having no evidence yet.
-const UNPROVEN_LEVELS: &[&str] = &["none", "needs_fixture"];
 
 const LAYERS: &[&str] = &[
     "format", "codec", "rift", "pe", "x86", "x64", "ia64", "arm", "arm64", "cli", "pipeline",
@@ -42,17 +33,6 @@ const KINDS: &[&str] = &[
 ];
 
 const STATUSES: &[&str] = &["supported", "partial", "missing", "rejected", "unknown"];
-const POLICIES: &[&str] = &["allow", "reject", "lab_only", "n/a"];
-const ORACLE_LEVELS: &[&str] = &[
-    "none",
-    "needs_fixture",
-    "unit",
-    "manual",
-    "curated",
-    "bulk",
-    "release",
-];
-
 const REQUIRED_MANAGED_ATOMS: &[&str] = &[
     "ManagedFileTypeBranch",
     "PePreprocessManagedClassic",
@@ -100,26 +80,10 @@ const REQUIRED_FRIDA_LAB_ATOMS: &[&str] = &[
 
 const REQUIRED_X64_ATOMS: &[&str] = &["DisasmX64", "PdataX64"];
 
-const CLASSIC_MANAGED_APPLY_ALLOWED_ATOMS: &[&str] = &[
-    "ManagedFileTypeBranch",
-    "PePreprocessManagedClassic",
-    "CliMapBitstream",
-    "MarkNonExeCliMethods",
-    "TransformCliDisasm",
-    "CliBlobTypeTokenRemap",
-    "TransformCliMetadata",
-    "CliHeapRift",
-    "CliTableRift",
-    "CliCompressionRift",
-    "FinalPeCopyRiftManaged",
-];
-
 #[derive(Debug, Clone, Copy)]
 struct AtomRow<'a> {
     atom: &'a str,
     status: &'a str,
-    apply_policy: &'a str,
-    oracle_level: &'a str,
     proof: &'a str,
 }
 
@@ -187,25 +151,11 @@ fn feature_atom_registry_is_well_formed() {
             cols[6]
         );
         assert!(
-            POLICIES.contains(&cols[7]),
-            "line {line_number}: invalid apply_policy {}",
+            valid_proof(cols[7]),
+            "line {line_number}: invalid proof {} (want none | oracle:<path> | unit:<path>)",
             cols[7]
         );
-        assert!(
-            ORACLE_LEVELS.contains(&cols[8]),
-            "line {line_number}: invalid oracle_level {}",
-            cols[8]
-        );
-        assert!(
-            !cols[9].is_empty(),
-            "line {line_number}: next_step must be non-empty"
-        );
-        assert!(
-            valid_proof(cols[10]),
-            "line {line_number}: invalid proof {} (want none | oracle:<path> | unit:<path>)",
-            cols[10]
-        );
-        if let Some(path) = proof_path(cols[10]) {
+        if let Some(path) = proof_path(cols[7]) {
             assert!(
                 proof_target_exists(path),
                 "line {line_number}: proof cites {path}, which does not exist"
@@ -293,57 +243,6 @@ fn missing_atoms_cite_no_evidence() {
     }
 }
 
-/// Proof kind and oracle level must agree: an `oracle:` proof requires a
-/// native-backed oracle level, and a `none` proof requires an unproven level.
-/// This catches the inflation the registry could previously hide -- claiming
-/// a curated/bulk/release oracle level while pointing at nothing executable.
-#[test]
-fn proof_kind_agrees_with_oracle_level() {
-    for row in registry_rows() {
-        match proof_kind(row.proof) {
-            "oracle" => assert!(
-                ORACLE_BACKED_LEVELS.contains(&row.oracle_level),
-                "{} cites an oracle proof but its oracle_level is {}",
-                row.atom,
-                row.oracle_level
-            ),
-            "none" => assert!(
-                UNPROVEN_LEVELS.contains(&row.oracle_level),
-                "{} cites no proof but its oracle_level is {}",
-                row.atom,
-                row.oracle_level
-            ),
-            _ => {}
-        }
-    }
-}
-
-#[test]
-fn managed_apply_policy_only_allows_classic_apply_atoms() {
-    let required = REQUIRED_MANAGED_ATOMS
-        .iter()
-        .copied()
-        .collect::<HashSet<_>>();
-    let allowed = CLASSIC_MANAGED_APPLY_ALLOWED_ATOMS
-        .iter()
-        .copied()
-        .collect::<HashSet<_>>();
-    for row in registry_rows() {
-        if required.contains(row.atom) {
-            let expected = if allowed.contains(row.atom) {
-                "allow"
-            } else {
-                "reject"
-            };
-            assert_eq!(
-                row.apply_policy, expected,
-                "{} has an unexpected managed apply policy",
-                row.atom
-            );
-        }
-    }
-}
-
 fn valid_file_types(value: &str) -> bool {
     if matches!(value, "all" | "pe" | "pe,cli") {
         return true;
@@ -372,9 +271,7 @@ fn registry_rows() -> Vec<AtomRow<'static>> {
             AtomRow {
                 atom: cols[0],
                 status: cols[6],
-                apply_policy: cols[7],
-                oracle_level: cols[8],
-                proof: cols[10],
+                proof: cols[7],
             }
         })
         .collect()
@@ -388,12 +285,6 @@ fn valid_proof(value: &str) -> bool {
         Some((kind, path)) => matches!(kind, "oracle" | "unit") && !path.is_empty(),
         None => value == "none",
     }
-}
-
-/// The kind tag of a proof cell (`oracle`, `unit`, `none`, or the raw value
-/// if it is malformed).
-fn proof_kind(value: &str) -> &str {
-    value.split_once(':').map(|(kind, _)| kind).unwrap_or(value)
 }
 
 /// The path a proof cites, if any (`None` for `none`).

@@ -9,7 +9,7 @@ edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/jlevere/msdelta"
-description = "Pure-Rust encoder and decoder for Microsoft's MSDelta (PA30/PA31/PA19) binary patch format."
+description = "Rust implementation of Microsoft PA30 and PA31 binary deltas with partial PA19 decoding."
 categories = ["compression", "parser-implementations", "os::windows-apis"]
 keywords = ["windows", "delta", "patch", "manifest", "winsxs"]
 # Keep the published tarball lean: real WinSxS manifest fixtures and the fuzz

@@ -1,17 +1,8 @@
 //! PA19 legacy binary patch format codec.
 //!
-//! PA19 is the older Microsoft binary patch format used before PA30.
-//! It uses standard Microsoft LZX compression (same as CAB files)
-//! with source-byte-addition delta encoding.
-//!
-//! The format is implemented in `mspatcha.dll` (decoder) and
-//! `mspatchc.dll` (encoder) on Windows.
-//!
-//! Key differences from PA30:
-//! - Uses standard LZX (not PseudoLzx)
-//! - Simpler header format (no bitstream encoding for header fields)
-//! - CRC32 integrity checking (not MD5/SHA)
-//! - E8 call instruction transform for x86 code
+//! Windows uses `mspatchc.dll` to create PA19 patches and `mspatcha.dll` to
+//! apply them. The current reader misinterprets the header of the captured
+//! source-dependent patch in `tests/fixtures/pa19-native`.
 
 #![forbid(unsafe_code)]
 

@@ -1,18 +1,7 @@
 //! The transform-atom trait, metadata, and registry.
 //!
-//! Each PE source transform is a zero-sized type implementing [`Transform`] in
-//! its own module, carrying its own [`AtomMeta`]. A unit test asserts that
-//! every *registered* transform's structural columns match its row in
-//! `docs/feature-atoms.tsv`, so a migrated atom and its registry row cannot
-//! silently disagree.
-//!
-//! This is one direction of the eventual generate-from-code contract: it checks
-//! the atoms that have been migrated, not yet the whole file (un-migrated rows
-//! and rows-without-code are still only guarded by `tests/feature_atoms_
-//! registry.rs`). Status, apply policy, oracle level, and proof stay
-//! registry-owned until the re-rail plan's Phase 2 derives them from oracle
-//! results. The registry interleaves classic CLI passes with PE transforms in native
-//! execution order. CLI4 remains outside this apply path.
+//! The registry runs PE and classic CLI passes in native order. Tests compare
+//! each registered transform's structural metadata with `docs/feature-atoms.tsv`.
 
 use super::cli::{map::CliMapModel, metadata::CliMetadataModel};
 use super::parse::{PeInfo, PeMachine};
@@ -60,10 +49,7 @@ pub(crate) struct SourceCtx<'a> {
 
 /// One PE source transform: `source -> T(source)`, applied in place.
 ///
-/// The same transform runs on both the create and apply pipelines (genuine
-/// `PreProcessPEForApply` is shared), so it has a single direction; the
-/// bidirectional validation in the re-rail plan is a property of the pipeline,
-/// not a method pair on this trait.
+/// The pipeline can prepare a source for creation or application.
 pub(crate) trait Transform {
     fn meta(&self) -> AtomMeta;
     fn apply(&self, ctx: &mut SourceCtx<'_>);

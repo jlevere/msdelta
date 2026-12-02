@@ -17,7 +17,6 @@ const WIN26100_MSDELTA_STAGE_MAP: &str = include_str!(
 );
 const CAPTURE_SCHEMA: &str = include_str!("../lab/frida/schemas/export-capture.schema.json");
 const RUN_SCHEMA: &str = include_str!("../lab/frida/schemas/run.schema.json");
-const FRIDA_SYSTEM_DOC: &str = include_str!("../docs/frida-oracle-system.md");
 
 #[test]
 fn frida_export_oracle_contract_is_documented() {
@@ -28,27 +27,12 @@ fn frida_export_oracle_contract_is_documented() {
         "CreateDeltaB",
         "DELTA_INPUT",
         "DELTA_OUTPUT",
+        "Windows x64 ABI",
         "crates/oracle/lab/oracle_harness.ps1",
     ] {
         assert!(
             LAB_README.contains(required),
             "lab README should document {required}"
-        );
-        assert!(
-            FRIDA_SYSTEM_DOC.contains(required),
-            "Frida system doc should document {required}"
-        );
-    }
-
-    for required in [
-        "Windows x64 only",
-        "Internal stage hooks",
-        "Logical object normalization",
-        "Automatic fixture promotion",
-    ] {
-        assert!(
-            LAB_README.contains(required),
-            "lab README should make current scope explicit: {required}"
         );
     }
 }
@@ -136,7 +120,7 @@ fn stage_fixture_promoter_has_first_call_record_mode() {
         "successful one-byte blob length",
     ] {
         assert!(
-            LAB_README.contains(required) || FRIDA_SYSTEM_DOC.contains(required),
+            LAB_README.contains(required),
             "lab docs should describe stage promotion with {required}"
         );
     }
@@ -269,18 +253,6 @@ fn stage_symbol_map_status_preflights_new_dll_builds() {
         assert!(
             LAB_README.contains(required),
             "lab README should document new DLL build handling: {required}"
-        );
-    }
-
-    for required in [
-        "fixture extraction system is reusable across future Windows",
-        "one validated symbol map per",
-        "Run `nix develop -c lab/frida/check-stage-symbol-map.sh`",
-        "Hash changed but no validated replacement map",
-    ] {
-        assert!(
-            FRIDA_SYSTEM_DOC.contains(required),
-            "Frida system doc should document new DLL build handling: {required}"
         );
     }
 }

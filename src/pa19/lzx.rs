@@ -5,10 +5,7 @@
 
 use crate::{Error, Result};
 
-/// Decompress a PA19 LZX delta and apply it to the source.
-///
-/// The LZX-compressed data decompresses to the target file directly,
-/// using the source (old file) as the reference window.
+/// Decode one LZX chunk. Source history and multi-chunk framing are incomplete.
 pub fn decompress_delta(
     _source: &[u8],
     lzx_data: &[u8],

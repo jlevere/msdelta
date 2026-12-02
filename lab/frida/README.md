@@ -1,14 +1,12 @@
 # Frida Lab
 
-This lab captures native MSDelta behavior from live Windows DLLs. The first
-implemented atom is `FridaExportOracle`: export-level capture for
+This lab captures native MSDelta behavior from live Windows DLLs. The
+`FridaExportOracle` adapter records calls to
 `ApplyDeltaB`, `ApplyDeltaGetReverseB`, and `CreateDeltaB`.
 
-The capture wrapper runs any target command under Frida. That command can be
-the existing PowerShell oracle harness at
-`crates/oracle/lab/oracle_harness.ps1`, a small custom test program, or a
-future fixture generator. The Frida layer observes native export calls and
-writes stable capture artifacts.
+The wrapper can run `crates/oracle/lab/oracle_harness.ps1` or a custom test
+program under Frida. It records the buffers passed to and returned by each
+export.
 
 ## Setup
 
@@ -215,78 +213,19 @@ agent/
     cli-managed.js             managed CLI metadata/map extraction adapters
 ```
 
-Future atoms should follow the same shape. Keep private layout offsets in the
-symbol map, keep extraction code in one atom-family module, and register a named
-capture adapter through `MSDELTA_STAGE_CAPTURE_ADAPTERS`. The generic stage
-agent should not grow atom-specific branches beyond calling the adapter's
-`captureInputs`, optional `captureState`, `readObject`, and `readPlan`
-functions.
-
-## Current Scope
-
-Supported now:
-
-- Windows x64 only.
-- `msdelta.dll`, `UpdateCompression.dll`, and `mspatcha.dll` export hooks.
-- `ApplyDeltaB` source/delta input and target output capture.
-- `ApplyDeltaGetReverseB` source/delta input, target output, and reverse-delta
-  output capture.
-- `CreateDeltaB` source/target input and delta output capture.
-- Module provenance: path, base, size, and SHA-256 when readable.
-- Local `frida-inject.exe` file-sink mode for Windows hosts where remote
-  `frida-server` transport is unstable.
-- Local import of `frida-inject.exe` stdout plus file-sink blobs into
-  `run.json`, `capture.json`, and `blobs/*.bin`.
-- Repeatable Windows-side managed corpus generation for native executable
-  delta controls.
-- Internal stage hooks: hash-selected, module-specific Frida hooks from
-  `lab/frida/symbol-maps`.
-- Stage capture adapters registered by capture name, so each new internal atom
-  owns its input capture and object normalization without changing the generic
-  hook lifecycle.
-- Logical object normalization for managed metadata and CLI map bitstream records.
-- Replay-checked native reader-window blob capture for stage parser atoms.
-- Pure method call records for stage algebra atoms: stable call inputs, native
-  return values, and normalized object snapshots.
-- `CliMetadataBitstream` object and reader-bitstream capture for Win26100 `msdelta.dll`
-  (`compo::CliMetadata::InternalFromBitReader`, RVA `0x1cba0` for
-  `ac96e0c3...f4358eb`).
-- `CliMapBitstream` object and reader-bitstream capture for Win26100 `msdelta.dll`
-  (`compo::CliMap::FromBitReader`, RVA `0x1a160` for
-  `ac96e0c3...f4358eb`).
-- `CliCodedTokenMap` call-record capture for Win26100 `msdelta.dll`
-  (`compo::CliMap::MapCoded`, RVA `0x22578`, and
-  `compo::CliMap::MapCodedExact`, RVA `0x499c0`, for
-  `ac96e0c3...f4358eb`).
-- Local import of stage object JSON into `objects/*.json` and standalone reader
-  inputs into `blobs/*.bin`.
-
-Not supported yet:
-
-- x86 process ABI.
-- Automatic fixture promotion.
-- Normalized native-vs-Rust stage diffing.
-- Windows/DLL version matrix capture.
-- CLI compression-rift object normalization.
-
-Near-term lab priorities:
-
-1. Promote stage captures with a reusable command instead of one-off scripts.
-2. Add targeted harnesses for narrow evidence gaps, starting with
-   non-identity `CliMap::MapCoded`.
-3. Add object normalizers for PE info, CLI4 metadata/map, and CLI compression
-   rift builders.
-4. Re-run the same capture set across another Windows build and compare drift
-   by atom.
+Private object layouts and function RVAs are specific to the DLL hash.
+The stage agent records parser inputs by replaying the consumed bit window.
+It stores normalized objects separately from input bytes. For non-reader calls,
+it records the inputs, return value, and logical object state used for replay.
+The [symbol maps](symbol-maps/) identify the available hooks for each build.
 
 ## Contract Notes
 
-On Windows x64, `DELTA_INPUT` is larger than eight bytes, so the native ABI
-passes it by pointer to a caller-provided temporary. The export oracle reads
+In the Windows x64 ABI, `DELTA_INPUT` is larger than eight bytes and is passed
+by pointer to a caller-provided temporary. The export oracle reads
 those temporary structures on function entry, copies the input buffers
 immediately, and reads `DELTA_OUTPUT` buffers on function return before the
 caller can release them with `DeltaFree`.
 
-Do not treat export captures as atom-complete fixtures. They prove API-level
-behavior and provide raw material for fixture promotion, but internal atoms
-still need stage oracles once their hooks exist.
+Export captures establish behavior at the API boundary. An intermediate
+transform needs its own before/after capture on the same input.

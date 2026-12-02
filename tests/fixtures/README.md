@@ -23,28 +23,10 @@ All files have been verified to begin with the DCM wrapper magic
 | `amd64_microsoft-windows-network-security_*.manifest` | 9.3 KB | ~P99 |
 | `wow64_microsoft-windows-o..euapcommonproxystub_*.manifest` | 175 KB | Largest manifest on the box |
 
-## What's missing: decoded XML
-
-Each DCM-compressed manifest ideally pairs with its decoded XML form
-(`<file>.manifest.xml`) so round-trip tests can assert byte-equivalence.
-That side is not collected yet — producing it requires a working
-decoder. Options for unblocking it:
-
-1. **Build/install `wcpex`** (https://github.com/smx-smx/wcpex) on a
-   Windows host and run it against each manifest. Closest pre-existing
-   reference implementation.
-2. **Write a P/Invoke wrapper** in PowerShell or C# that calls
-   `wcp.dll!IsManifestCompressed` + `wcp.dll!DecompressManifest`
-   directly. Single-purpose, no third-party dependency.
-3. **Bootstrap once we have our own decoder**, then use it on the same
-   inputs and pin the output as the golden file. Risky as the only
-   source of truth — but acceptable as a second check alongside (1) or
-   (2).
+The `decoder_matches_msdelta_dll` test in [the apply module](../../src/pa30/mod.rs)
+checks the seven decoded manifests against native MD5 values.
 
 ## Distribution caveat
 
 These files are extracted from a Microsoft product image and are not
-freely redistributable. They are checked-in here as test inputs for
-local development; downstream packaging (e.g. publishing to crates.io)
-should exclude this directory and direct users to regenerate from their
-own Windows install via the staging script in this project.
+freely redistributable. The published crate excludes this directory.
