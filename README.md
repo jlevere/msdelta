@@ -86,6 +86,7 @@ option described above.
 The [feature index](docs/feature-atoms.tsv) links individual operations to tests
 and Windows captures. Its `proof` column identifies a Windows artifact or replay
 (`oracle:`), a Rust-only test (`unit:`), or an evidence gap (`none`).
+The [PA30 copy semantics chapter](docs/pa30-copy-semantics.md) traces a source copy across a rift breakpoint.
 The [managed format notes](docs/managed-cli-atoms.md)
 describe the metadata and copy maps. For native comparisons, see the
 [Windows cross-check](tests/windows/README.md) and [stage capture runbook](lab/frida/README.md).

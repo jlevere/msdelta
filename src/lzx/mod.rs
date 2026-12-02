@@ -99,6 +99,70 @@ mod tests {
     use super::*;
     use crate::bitstream::{BitReader, BitWriter};
 
+    // Worked example in docs/pa30-copy-semantics.md.
+    #[test]
+    fn pa30_copy_across_rift_breakpoint() {
+        let case = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/atoms/PePipelineExistingNative/cli-constructor-token-boundary");
+        let read = |name: &str| std::fs::read(case.join(name)).unwrap();
+        let delta = read("delta.pa30");
+        let parsed = crate::pa30::parse(&delta).unwrap();
+        let reference = read("transformed-source.bin");
+        let native_target = read("decompressed-target.bin");
+        assert_eq!(reference.len(), 3072);
+        assert_eq!(
+            crate::pa30::apply(&read("source.bin"), &delta).unwrap(),
+            read("target.bin")
+        );
+
+        // Walk the flat-coded stream to this target offset. This distinguishes
+        // one crossing instruction from two adjacent copies with identical output.
+        let mut reader = BitReader::new(&parsed.patch_data).unwrap();
+        assert!(RiftTable::from_reader(&mut reader)
+            .unwrap()
+            .entries
+            .is_empty());
+        assert_eq!(reader.read_bits(1).unwrap(), 1);
+        let tables = SegmentTables::from_flat().unwrap();
+        let mut next_symbol = || decode::read_symbol(&tables, &mut reader).unwrap();
+        let mut target_offset = 0;
+        while target_offset < 1159 {
+            target_offset += next_symbol().1;
+        }
+        assert_eq!(target_offset, 1159);
+        assert_eq!(next_symbol(), (SOURCE_COPY, 13));
+        for literal in b"Add" {
+            assert_eq!(next_symbol(), (u32::from(*literal), 1));
+        }
+        assert_eq!(next_symbol(), (LRU_BASE, 3));
+
+        // The native capture stores signed little-endian (position, read position) pairs.
+        let bytes = read("caller-rift.bin");
+        let pairs = bytes.chunks_exact(16);
+        assert!(pairs.remainder().is_empty());
+        let entries = pairs
+            .map(|pair| rift::RiftEntry {
+                source: i64::from_le_bytes(pair[..8].try_into().unwrap()),
+                target: i64::from_le_bytes(pair[8..].try_into().unwrap()),
+            })
+            .collect();
+        let caller = RiftTable { entries };
+        let (target, origins) = decompress_with_copy_source(
+            &reference,
+            &parsed.patch_data,
+            native_target.len(),
+            Some(&caller),
+        )
+        .unwrap();
+        assert_eq!(target, native_target);
+        assert_eq!(&target[1159..1178], b"\0.ctor\0Value\0Added\0");
+        assert_eq!(
+            &origins[1159..1172],
+            &[1111, 1106, 1107, 1108, 1109, 1110, 1111, 1112, 1113, 1114, 1115, 1116, 1117]
+        );
+        assert_eq!(&origins[1172..1178], &[-1, -1, -1, 1127, 1128, 1129]);
+    }
+
     #[test]
     fn encode_decode_match_source_copy() {
         let tables = SegmentTables::from_flat().unwrap();
