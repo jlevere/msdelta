@@ -73,7 +73,7 @@ msdelta = { version = "0.1", default-features = false }
 | Path | Evidence and limits |
 |------|---------------------|
 | PA30 RAW and DCM manifests | The decoder reconstructs the bundled manifests against Windows output hashes. The writer emits PseudoLzx. For RAW input, the `BsDiff` option sets flag `0x100` on a PseudoLzx patch. |
-| PA30 PE (i386 and AMD64) | Rust apply matches the target hash for 658 of 659 cases in the local bulk corpus. The exception is a managed assembly. The Rust writer reconstructs all 658 through Rust apply. None of those deltas matched Windows byte-for-byte. Native acceptance of Rust PE output remains unverified across that corpus. |
+| PA30 PE (i386 and AMD64) | On Windows Server 2025 build 26100.32230, `msdelta.dll!ApplyDeltaB` reconstructed all 659 local bulk targets byte for byte from Rust `create --type auto --hash md5` output. Auto-detection used PE for 658 and RAW for one. Rust apply reconstructed 658 of the 659 targets from fresh `msdelta.dll!CreateDeltaB` MD5 deltas. The exception is the x86 managed `Microsoft.Management.Infrastructure.Native.dll`. |
 | Classic managed PE (.NET) | Rust apply matches 78 of 80 targets in the local managed corpus. All 14 committed managed cases pass apply and Rust encode/apply. Signature grammar and byte ownership during transformation remain partial. |
 | PA31 | The local Windows Update corpus covers 377 baseless RAW deltas and the reverse corpus covers 11 native reverse deltas. Committed header tests reproduce Rust RAW output accepted by `UpdateCompression.dll` with MD5, SHA-256, and no hash. |
 | PA19 | The parser misreads sizes in the native source-dependent fixture. Source-seeded, multi-chunk apply is incomplete. There is no PA19 writer. |

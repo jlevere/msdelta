@@ -98,7 +98,9 @@ fn best_match_at(
                 LRU_BASE + 1
             } else if lru[2] == distance {
                 LRU_BASE + 2
-            } else if let Some(signed) = signed_delta_raw(distance, rift_offset) {
+            } else if let Some(signed) =
+                signed_delta_raw(distance, rift_offset, combined_pos as i64)
+            {
                 signed
             } else {
                 distance as u32 + RAW_OFFSET_BASE
@@ -654,7 +656,12 @@ fn write_composite_format_multi(
 /// Inverse of decode.rs `decode_offset` slots 0-2, whose
 /// `distance = raw_offset - OFFSET_BIAS - rift_offset`; so
 /// `raw_offset = distance + OFFSET_BIAS + rift_offset`, valid in [0, SOURCE_COPY).
-fn signed_delta_raw(distance: i64, rift_offset: i64) -> Option<u32> {
+fn signed_delta_raw(distance: i64, rift_offset: i64, position: i64) -> Option<u32> {
+    // Windows checks the unadjusted rift base before applying the signed
+    // correction. It must point into the preceding virtual bytes [0, position).
+    if rift_offset >= 0 || rift_offset < -position {
+        return None;
+    }
     let raw = distance + OFFSET_BIAS as i64 + rift_offset;
     (0..SOURCE_COPY as i64).contains(&raw).then_some(raw as u32)
 }
@@ -925,6 +932,22 @@ pub(super) fn encode_match(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod signed_offset_tests {
+    use super::{signed_delta_raw, OFFSET_BIAS};
+
+    #[test]
+    fn signed_copy_requires_an_addressable_rift_base() {
+        // The failed Windows copy had a valid distance of 596, but its
+        // unadjusted base was 6334 - 25088, before the reference began.
+        assert_eq!(signed_delta_raw(596, -25088, 6334), None);
+        assert_eq!(signed_delta_raw(3, 0, 10), None);
+        assert_eq!(signed_delta_raw(3, 1, 10), None);
+        assert_eq!(signed_delta_raw(3, -10, 10), Some(OFFSET_BIAS - 7));
+        assert_eq!(signed_delta_raw(3, -1, 10), Some(OFFSET_BIAS + 2));
+    }
 }
 
 #[cfg(test)]

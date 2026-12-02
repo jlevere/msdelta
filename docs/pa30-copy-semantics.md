@@ -47,7 +47,7 @@ The worked example uses distinct keys. [PE copy-map construction](../src/pa30/co
 |---|---|
 | Literal byte | Append the byte carried by the instruction. Leave the recent distances alone. |
 | `SOURCE_COPY` (offset slot 3) | Read at `p + s`. Stop the current run at the next breakpoint. If the instruction has bytes left, look up the new displacement and continue. |
-| Signed offset (slots 0–2) | For decoded raw value `r`, set `d = (r - 0x2a000) - s` at match start. Use this distance for the whole match. |
+| Signed offset (slots 0–2) | Windows first requires the unadjusted rift position `p + s` to lie in `[0, p)`. For decoded raw value `r`, set `d = (r - 0x2a000) - s` at match start. Use this distance for the whole match. |
 | Recent distance (slots 4–6) | Select entry 0, 1, or 2 from the recent-distance list and use that distance for the whole match. |
 | Explicit distance (slots 7 and above) | For an ordinary positive distance, the decoded raw value is `0x54003 + d`. Use `d` for the whole match. |
 
