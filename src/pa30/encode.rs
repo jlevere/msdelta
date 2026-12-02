@@ -35,7 +35,7 @@ pub enum FileType {
 /// Options for creating a PA30 delta.
 #[derive(Debug, Clone)]
 pub struct CreateOptions {
-    hash_alg: u32,
+    hash_alg: Option<u32>,
     codec: Codec,
     file_type: FileType,
     version: FormatVersion,
@@ -44,7 +44,7 @@ pub struct CreateOptions {
 impl Default for CreateOptions {
     fn default() -> Self {
         CreateOptions {
-            hash_alg: HASH_ALG_NONE,
+            hash_alg: None,
             codec: Codec::default(),
             file_type: FileType::default(),
             version: FormatVersion::PA30,
@@ -59,9 +59,10 @@ impl CreateOptions {
 
     /// Set the hash algorithm for target integrity verification and, for PA31,
     /// verification of the original source.
+    /// Defaults to SHA-256 for PE deltas and no hash for raw deltas.
     /// Use `HASH_ALG_MD5`, `HASH_ALG_SHA256`, or `HASH_ALG_NONE`.
     pub fn hash_algorithm(mut self, alg: u32) -> Self {
-        self.hash_alg = alg;
+        self.hash_alg = Some(alg);
         self
     }
 
@@ -177,15 +178,11 @@ impl CreateOptions {
                 }
             };
 
-        // Genuine PE deltas carry a SHA-256 target hash (hash_alg 0x800C); RAW
-        // deltas use whatever the caller configured. Matching this is the first
-        // step toward byte-exact PE parity (without it the header diverges at the
-        // hash_alg field) and lets apply verify integrity like genuine.
-        let effective_hash_alg = if file_type_val != 1 {
-            HASH_ALG_SHA256
+        let effective_hash_alg = self.hash_alg.unwrap_or(if file_type_val == 1 {
+            HASH_ALG_NONE
         } else {
-            self.hash_alg
-        };
+            HASH_ALG_SHA256
+        });
         let target_hash = if effective_hash_alg != HASH_ALG_NONE {
             get_signature(target, effective_hash_alg)?.hash
         } else {

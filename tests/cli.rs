@@ -54,6 +54,38 @@ fn round_trip_create_apply() {
     assert_eq!(std::fs::read(&out).unwrap(), tgt, "round-trip mismatch");
 }
 
+#[test]
+fn create_pe_honors_explicit_hash() {
+    use msdelta::pa30::{get_info, get_signature, HASH_ALG_MD5, HASH_ALG_NONE, HASH_ALG_SHA256};
+
+    let pair = fixtures().join("pe-decode/amd64_provdiagnostics");
+    let target = std::fs::read(pair.join("target.bin")).unwrap();
+    for (arg, algorithm) in [
+        (None, HASH_ALG_SHA256),
+        (Some("md5"), HASH_ALG_MD5),
+        (Some("none"), HASH_ALG_NONE),
+    ] {
+        let mut cmd = bin();
+        cmd.args(["create", "--type", "auto"])
+            .arg(pair.join("base.bin"))
+            .arg(pair.join("target.bin"));
+        if let Some(hash) = arg {
+            cmd.args(["--hash", hash]);
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let header = get_info(&output.stdout).unwrap();
+        assert_eq!(header.file_type, 8);
+        assert_eq!(header.hash_alg_id as u32, algorithm);
+        let expected = if algorithm == HASH_ALG_NONE {
+            Vec::new()
+        } else {
+            get_signature(&target, algorithm).unwrap().hash
+        };
+        assert_eq!(header.target_hash, expected);
+    }
+}
+
 /// A real DCM-wrapped WinSxS manifest decodes against the base manifest.
 #[test]
 fn decode_real_manifest() {

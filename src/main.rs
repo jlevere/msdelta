@@ -108,9 +108,9 @@ struct CreateArgs {
     #[arg(short, long)]
     output: Option<PathBuf>,
 
-    /// Target-integrity hash embedded in the delta.
-    #[arg(long, value_enum, default_value_t = HashAlg::None)]
-    hash: HashAlg,
+    /// Target-integrity hash (defaults to sha256 for PE deltas and none for raw deltas).
+    #[arg(long, value_enum)]
+    hash: Option<HashAlg>,
 
     /// Compression codec.
     #[arg(long, value_enum, default_value_t = CodecArg::Lzx)]
@@ -424,9 +424,11 @@ fn cmd_create(args: CreateArgs) -> Result<()> {
     let target = read(&args.target)?;
 
     let mut opts = CreateOptions::new()
-        .hash_algorithm(args.hash.id())
         .codec(args.codec.into())
         .file_type(args.file_type.into());
+    if let Some(hash) = args.hash {
+        opts = opts.hash_algorithm(hash.id());
+    }
     if args.pa31 {
         opts = opts.version(FormatVersion::PA31);
     }
