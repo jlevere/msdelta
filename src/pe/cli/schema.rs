@@ -93,17 +93,11 @@ pub(crate) mod table {
     pub(crate) const STANDALONE_SIG: u8 = 0x11;
     pub(crate) const PROPERTY: u8 = 0x17;
     pub(crate) const TYPE_SPEC: u8 = 0x1b;
+    pub(crate) const GENERIC_PARAM: u8 = 0x2a;
     pub(crate) const METHOD_SPEC: u8 = 0x2b;
 }
 
-/// The grammar of a `#Blob`-heap signature, i.e. how MSDelta walks a blob column
-/// to remap its embedded coded indexes. These `kind` codes are read verbatim
-/// from `msdelta.dll`'s static column-descriptor table (`.rdata`, the `iVar16==4`
-/// blob columns of `RiftTransformCliMetadata::Transform`); they are ground truth,
-/// not inferred. Only `MethodSig`/`MemberRefSig` are confirmed to take the
-/// method/field-signature TypeDefOrRef-remap path in our decoder today; the rest
-/// are recorded for completeness and to make the dispatch honest about what is
-/// and isn't handled. See [[managed-tail-diagnosis]].
+/// Signature grammar selected by the metadata column that owns a blob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SignatureKind {
     /// kind 1 -- MethodDef.Signature (MethodDefSig).
@@ -418,7 +412,7 @@ const GENERIC_PARAM_CONSTRAINT_COLUMNS: &[ColumnSchema] = &[
     ),
 ];
 
-pub(crate) const METADATA_TABLES: &[TableSchema] = &[
+pub(crate) const METADATA_TABLES: &[TableSchema; 45] = &[
     table(0x00, "Module", MODULE_COLUMNS),
     table(0x01, "TypeRef", TYPEREF_COLUMNS),
     table(0x02, "TypeDef", TYPEDEF_COLUMNS),
@@ -461,7 +455,7 @@ pub(crate) const METADATA_TABLES: &[TableSchema] = &[
     table(0x27, "ExportedType", EXPORTED_TYPE_COLUMNS),
     table(0x28, "ManifestResource", MANIFEST_RESOURCE_COLUMNS),
     table(0x29, "NestedClass", NESTED_CLASS_COLUMNS),
-    table(0x2a, "GenericParam", GENERIC_PARAM_COLUMNS),
+    table(table::GENERIC_PARAM, "GenericParam", GENERIC_PARAM_COLUMNS),
     table(0x2b, "MethodSpec", METHOD_SPEC_COLUMNS),
     table(
         0x2c,
@@ -569,10 +563,30 @@ pub(crate) const CODED_INDEXES: &[CodedIndexSchema] = &[
     ),
 ];
 
+// The classic delta engine reads the older GenericParam layout, including
+// its trailing Kind coded index. CLI4 uses the four-column ECMA layout.
+const CLASSIC_GENERIC_PARAM_COLUMNS: &[ColumnSchema] = &[
+    GENERIC_PARAM_COLUMNS[0],
+    GENERIC_PARAM_COLUMNS[1],
+    GENERIC_PARAM_COLUMNS[2],
+    GENERIC_PARAM_COLUMNS[3],
+    col("Kind", ColumnKind::Coded(CodedIndexKind::TypeDefOrRef)),
+];
+
+const CLASSIC_TABLES: [TableSchema; 45] = {
+    let mut tables = *METADATA_TABLES;
+    tables[table::GENERIC_PARAM as usize] = table(
+        table::GENERIC_PARAM,
+        "GenericParam",
+        CLASSIC_GENERIC_PARAM_COLUMNS,
+    );
+    tables
+};
+
 const CLASSIC_SCHEMA: MetadataSchema = MetadataSchema {
     flavor: CliSchemaFlavor::Classic,
     metadata_kind: "CliMetadata",
-    tables: METADATA_TABLES,
+    tables: &CLASSIC_TABLES,
     coded_indexes: CODED_INDEXES,
 };
 
@@ -587,6 +601,27 @@ pub(crate) fn metadata_schema(flavor: CliSchemaFlavor) -> &'static MetadataSchem
     match flavor {
         CliSchemaFlavor::Classic => &CLASSIC_SCHEMA,
         CliSchemaFlavor::Cli4 => &CLI4_SCHEMA,
+    }
+}
+
+impl CliSchemaFlavor {
+    pub(crate) fn table(self, id: u8) -> Option<&'static TableSchema> {
+        metadata_schema(self).tables.get(usize::from(id))
+    }
+
+    pub(crate) fn row_size(
+        self,
+        id: u8,
+        rows: &[u32; 64],
+        heaps: HeapIndexWidths,
+    ) -> Option<usize> {
+        Some(
+            self.table(id)?
+                .columns
+                .iter()
+                .map(|c| usize::from(column_width(c.kind, rows, heaps)))
+                .sum(),
+        )
     }
 }
 
@@ -627,14 +662,7 @@ pub(crate) fn row_size(
     row_counts: &[u32; 64],
     heap_widths: HeapIndexWidths,
 ) -> Option<usize> {
-    let table = table_schema(table_id)?;
-    Some(
-        table
-            .columns
-            .iter()
-            .map(|column| column_width(column.kind, row_counts, heap_widths) as usize)
-            .sum(),
-    )
+    CliSchemaFlavor::Cli4.row_size(table_id, row_counts, heap_widths)
 }
 
 pub(crate) fn column_width(

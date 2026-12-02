@@ -4,9 +4,7 @@ use crate::lzx::rift::{RiftEntry, RiftTable};
 use crate::pe::cli::blob::read_compressed_u32;
 use crate::pe::cli::map::CliMapModel;
 use crate::pe::cli::metadata::{CliColumnValue, CliMetadataModel};
-use crate::pe::cli::schema::{
-    coded_index_schema, table_schema, CliSchemaFlavor, ColumnKind, HeapKind,
-};
+use crate::pe::cli::schema::{coded_index_schema, CliSchemaFlavor, ColumnKind, HeapKind};
 use crate::{Error, Result};
 use std::collections::{BTreeMap, VecDeque};
 
@@ -877,7 +875,7 @@ pub(crate) fn build_cli_blob_and_rva_maps(
     };
 
     for table_id in 0..64u8 {
-        let Some(schema) = table_schema(table_id) else {
+        let Some(schema) = source_metadata.flavor.table(table_id) else {
             continue;
         };
         let table_map = &table_maps[table_id as usize];
@@ -1522,7 +1520,7 @@ mod tests {
     use super::*;
     use crate::pe::cli::metadata::{CliMetadataModel, CliStream, CliStreamSet};
     use crate::pe::cli::schema::{
-        row_size, CliSchemaFlavor, ColumnKind, HeapIndexWidths, HeapKind,
+        row_size, table_schema, CliSchemaFlavor, ColumnKind, HeapIndexWidths, HeapKind,
     };
 
     fn pairs(table: &RiftTable) -> Vec<(i64, i64)> {

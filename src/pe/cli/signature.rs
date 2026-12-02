@@ -19,6 +19,8 @@ const ELEMENT_TYPE_MVAR: u8 = 0x1e;
 const ELEMENT_TYPE_CMOD_REQD: u8 = 0x1f;
 const ELEMENT_TYPE_CMOD_OPT: u8 = 0x20;
 
+pub(super) const CALLCONV_FIELD: u8 = 0x06;
+const CALLCONV_LOCAL_SIG: u8 = 0x07;
 const IMAGE_CEE_CS_CALLCONV_GENERIC: u8 = 0x10;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,6 +62,27 @@ pub(crate) fn transform_classic_type_spec_blob(blob: &mut [u8], cli_map: &CliMap
     transformer.dialect = SignatureDialect::ClassicPa30;
     transformer.transform_type();
     transformer.rewrites
+}
+
+/// A classic standalone FIELD signature describes one type. For LOCAL_SIG the
+/// native walker skips the local count and visits only the first local type.
+pub(crate) fn transform_classic_standalone_blob(blob: &mut [u8], cli_map: &CliMapModel) -> usize {
+    let Some((kind, body)) = blob.split_first_mut() else {
+        return 0;
+    };
+    match *kind {
+        CALLCONV_FIELD => transform_classic_type_spec_blob(body, cli_map),
+        CALLCONV_LOCAL_SIG => {
+            let Ok((_, width)) = read_compressed_u32(body) else {
+                return 0;
+            };
+            let mut transformer = SignatureTransformer::new(&mut body[width..], cli_map);
+            transformer.dialect = SignatureDialect::ClassicPa30;
+            transformer.transform_param();
+            transformer.rewrites
+        }
+        _ => transform_classic_method_signature_blob(blob, cli_map),
+    }
 }
 
 pub(crate) fn transform_method_signature_blob(blob: &mut [u8], cli_map: &CliMapModel) -> usize {
@@ -171,6 +194,9 @@ impl<'a> SignatureTransformer<'a> {
             };
 
             match element_type {
+                ELEMENT_TYPE_VOID if self.dialect == SignatureDialect::ClassicPa30 => {
+                    return Walk::Complete
+                }
                 0x02..=0x0e | ELEMENT_TYPE_TYPEDBYREF | 0x18 | 0x19 | 0x1c => {
                     return Walk::Complete
                 }
@@ -370,6 +396,37 @@ mod tests {
 
         assert_eq!(rewrites, 1);
         assert_eq!(signature[4], (7 << 2) | 1);
+    }
+
+    #[test]
+    fn classic_method_continues_after_a_void_pointer() {
+        let mut map = CliMapModel::default();
+        map.tables[table::TYPE_DEF as usize] = rift(&[(3, 6)]);
+        let mut signature = [
+            0,
+            1,
+            ELEMENT_TYPE_PTR,
+            ELEMENT_TYPE_VOID,
+            ELEMENT_TYPE_CLASS,
+            13,
+        ];
+        assert_eq!(
+            transform_classic_method_signature_blob(&mut signature, &map),
+            1
+        );
+        assert_eq!(signature[5], 25);
+    }
+
+    #[test]
+    fn classic_standalone_signature_remaps_only_the_first_local() {
+        let mut map = CliMapModel::default();
+        map.tables[table::TYPE_DEF as usize] = rift(&[(3, 6)]);
+        let mut locals = [0x07, 2, ELEMENT_TYPE_CLASS, 13, ELEMENT_TYPE_CLASS, 13];
+        assert_eq!(transform_classic_standalone_blob(&mut locals, &map), 1);
+        assert_eq!(
+            locals,
+            [0x07, 2, ELEMENT_TYPE_CLASS, 25, ELEMENT_TYPE_CLASS, 13]
+        );
     }
 
     #[test]

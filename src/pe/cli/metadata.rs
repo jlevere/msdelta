@@ -3,8 +3,8 @@
 use crate::bitstream::{BitReader, BitWriter};
 use crate::pe::cli::blob::read_compressed_u32;
 use crate::pe::cli::schema::{
-    coded_index_schema, column_width, metadata_schema, row_size, table_schema, CliSchemaFlavor,
-    CodedIndexKind, ColumnKind, HeapIndexWidths, HeapKind, TableSchema, TABLE_SENTINEL,
+    coded_index_schema, column_width, CliSchemaFlavor, CodedIndexKind, ColumnKind, HeapIndexWidths,
+    HeapKind, TableSchema, TABLE_SENTINEL,
 };
 use crate::pe::cli::tokens::{
     BlobHeapOffset, GuidHeapIndex, MetadataRid, MetadataTableId, StringsHeapOffset,
@@ -187,7 +187,9 @@ impl CliMetadataModel {
             )
             .ok_or(Error::Malformed("CLI metadata: table row offset overflow"))?;
         let bytes = checked_slice(image, row_offset, row_size)?;
-        let schema = table_schema(table_id.get())
+        let schema = self
+            .flavor
+            .table(table_id.get())
             .ok_or(Error::Malformed("CLI metadata: unknown table schema"))?;
 
         Ok(CliTableRow {
@@ -361,11 +363,7 @@ pub(crate) fn read_cli_metadata_bitstream(
         if valid_table_mask & (1u64 << table_id) == 0 {
             continue;
         }
-        if metadata_schema(flavor)
-            .tables
-            .iter()
-            .all(|schema| schema.id != table_id as u8)
-        {
+        if flavor.table(table_id as u8).is_none() {
             return Err(Error::Malformed("CLI metadata: unknown present table id"));
         }
         *row_count = read_u32_bits(reader)?;
@@ -464,6 +462,16 @@ pub(crate) fn parse_cli_metadata_from_pe_info(
     pe: &PeInfo,
     flavor: CliSchemaFlavor,
 ) -> Result<CliMetadataModel> {
+    source_cli_metadata_from_pe_info(image, pe, flavor)?.ok_or(Error::Truncated)
+}
+
+/// A source whose table rows do not fit the selected layout contributes no
+/// metadata transforms or copy rifts. Other parse errors remain errors.
+pub(crate) fn source_cli_metadata_from_pe_info(
+    image: &[u8],
+    pe: &PeInfo,
+    flavor: CliSchemaFlavor,
+) -> Result<Option<CliMetadataModel>> {
     let clr = pe
         .data_directory(DataDirectoryKind::ClrRuntimeHeader)
         .ok_or(Error::Malformed("PE: missing CLR data directory"))?;
@@ -506,7 +514,7 @@ fn parse_cli_metadata_root(
     metadata_rva: u32,
     metadata_file_offset: usize,
     metadata_size: u32,
-) -> Result<CliMetadataModel> {
+) -> Result<Option<CliMetadataModel>> {
     checked_slice(image, metadata_file_offset, metadata_size as usize)?;
     let root = &image[metadata_file_offset..metadata_file_offset + metadata_size as usize];
     if root.get(..4) != Some(METADATA_SIGNATURE) {
@@ -548,9 +556,11 @@ fn parse_cli_metadata_root(
     let tables_size = tables.size as usize;
     checked_slice(root, tables_rel, tables_size)?;
     let table_stream = &root[tables_rel..tables_rel + tables_size];
-    let parsed_tables = parse_tables_stream(table_stream, tables.file_offset)?;
+    let Some(parsed_tables) = parse_tables_stream(table_stream, tables.file_offset, flavor)? else {
+        return Ok(None);
+    };
 
-    Ok(CliMetadataModel {
+    Ok(Some(CliMetadataModel {
         flavor,
         metadata_rva,
         metadata_file_offset,
@@ -569,7 +579,7 @@ fn parse_cli_metadata_root(
         row_counts: parsed_tables.row_counts,
         row_sizes: parsed_tables.row_sizes,
         table_file_offsets: parsed_tables.table_file_offsets,
-    })
+    }))
 }
 
 #[derive(Default)]
@@ -647,7 +657,11 @@ struct ParsedTablesStream {
     table_file_offsets: [Option<usize>; 64],
 }
 
-fn parse_tables_stream(tables: &[u8], tables_file_offset: usize) -> Result<ParsedTablesStream> {
+fn parse_tables_stream(
+    tables: &[u8],
+    tables_file_offset: usize,
+    flavor: CliSchemaFlavor,
+) -> Result<Option<ParsedTablesStream>> {
     checked_slice(tables, 0, 24)?;
     let heap_sizes = tables[6];
     let heap_widths = HeapIndexWidths {
@@ -662,11 +676,7 @@ fn parse_tables_stream(tables: &[u8], tables_file_offset: usize) -> Result<Parse
     let mut cursor = 24usize;
     for (table_id, row_count) in row_counts.iter_mut().enumerate() {
         if valid_table_mask & (1u64 << table_id) != 0 {
-            if metadata_schema(CliSchemaFlavor::Classic)
-                .tables
-                .iter()
-                .all(|schema| schema.id != table_id as u8)
-            {
+            if flavor.table(table_id as u8).is_none() {
                 return Err(Error::Malformed("CLI metadata: unknown present table id"));
             }
             *row_count = read_u32(tables, cursor)?;
@@ -681,7 +691,8 @@ fn parse_tables_stream(tables: &[u8], tables_file_offset: usize) -> Result<Parse
         if row_count == 0 {
             continue;
         }
-        let row_size = row_size(table_id, &row_counts, heap_widths)
+        let row_size = flavor
+            .row_size(table_id, &row_counts, heap_widths)
             .ok_or(Error::Malformed("CLI metadata: unknown table schema"))?;
         row_sizes[table_id as usize] = row_size as u32;
         table_file_offsets[table_id as usize] = Some(
@@ -692,18 +703,20 @@ fn parse_tables_stream(tables: &[u8], tables_file_offset: usize) -> Result<Parse
         let table_bytes = row_size
             .checked_mul(row_count as usize)
             .ok_or(Error::Malformed("CLI metadata: table byte size overflow"))?;
-        checked_slice(tables, cursor, table_bytes)?;
+        if table_bytes > tables.len() - cursor {
+            return Ok(None);
+        }
         cursor += table_bytes;
     }
 
-    Ok(ParsedTablesStream {
+    Ok(Some(ParsedTablesStream {
         heap_widths,
         valid_table_mask,
         sorted_table_mask,
         row_counts,
         row_sizes,
         table_file_offsets,
-    })
+    }))
 }
 
 fn build_cli_metadata_bitstream_record(
@@ -762,7 +775,9 @@ fn build_cli_metadata_bitstream_record(
         if row_count == 0 {
             continue;
         }
-        let row_size = row_size(table_id, &record.row_counts, record.heap_widths)
+        let row_size = record
+            .flavor
+            .row_size(table_id, &record.row_counts, record.heap_widths)
             .ok_or(Error::Malformed("CLI metadata: unknown table schema"))?;
         record.row_sizes[table_id as usize] = row_size as u32;
         record.table_file_offsets[table_id as usize] = Some(
@@ -1016,6 +1031,25 @@ mod tests {
     }
 
     #[test]
+    fn generic_param_rows_must_fit_the_selected_layout() {
+        let mut tables = vec![0u8; 28 + 2 * 8];
+        tables[8..16].copy_from_slice(&(1u64 << 0x2a).to_le_bytes());
+        tables[24..28].copy_from_slice(&2u32.to_le_bytes());
+        let modern = parse_tables_stream(&tables, 0, CliSchemaFlavor::Cli4)
+            .unwrap()
+            .unwrap();
+        assert_eq!(modern.row_sizes[0x2a], 8);
+        assert!(parse_tables_stream(&tables, 0, CliSchemaFlavor::Classic)
+            .unwrap()
+            .is_none());
+        tables.resize(28 + 2 * 10, 0);
+        let classic = parse_tables_stream(&tables, 0, CliSchemaFlavor::Classic)
+            .unwrap()
+            .unwrap();
+        assert_eq!(classic.row_sizes[0x2a], 10);
+    }
+
+    #[test]
     fn reads_typed_table_rows_and_heap_values() {
         let image = synthetic_managed_pe(false, StreamMutation::None);
         let model = parse_cli_metadata_from_pe(&image, CliSchemaFlavor::Classic).unwrap();
@@ -1102,7 +1136,7 @@ mod tests {
         };
         let image = std::fs::read(&path)
             .unwrap_or_else(|error| panic!("read optional sample {}: {error}", path.display()));
-        let model = parse_cli_metadata_from_pe(&image, CliSchemaFlavor::Classic)
+        let model = parse_cli4_metadata_from_pe(&image)
             .unwrap_or_else(|error| panic!("parse optional sample {}: {error}", path.display()));
 
         assert!(model.metadata_rva > 0);

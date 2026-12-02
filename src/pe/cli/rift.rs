@@ -5,13 +5,14 @@ use crate::pe::cli::map::CliMapModel;
 use crate::pe::cli::metadata::{
     CliMetadataBitstreamRecord, CliMetadataBitstreamStream, CliMetadataModel, CliStream,
 };
-use crate::pe::cli::schema::{column_width, table_schema, CliSchemaFlavor, HeapIndexWidths};
+use crate::pe::cli::schema::{column_width, CliSchemaFlavor, HeapIndexWidths};
 use crate::{Error, Result};
 
 const CLI_MAP_SOURCE_SENTINEL: i64 = u32::MAX as i64;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CliTableWidthRiftLayout<'a> {
+    pub(crate) flavor: CliSchemaFlavor,
     pub(crate) table_id: u8,
     pub(crate) source_table_file_offset: i64,
     pub(crate) target_table_file_offset: i64,
@@ -230,19 +231,22 @@ fn build_cli_compression_rift_impl(
         // Equal total row sizes alone do not establish a fixed layout: one
         // index can widen while another narrows. Native dispatch also compares
         // every column width before selecting the fixed-width helper.
-        let same_columns = table_schema(table_id as u8).is_some_and(|schema| {
-            schema.columns.iter().all(|column| {
-                column_width(
-                    column.kind,
-                    &source_metadata.row_counts,
-                    source_metadata.heap_widths,
-                ) == column_width(
-                    column.kind,
-                    &target_metadata.row_counts,
-                    target_metadata.heap_widths,
-                )
-            })
-        });
+        let same_columns = source_metadata
+            .flavor
+            .table(table_id as u8)
+            .is_some_and(|schema| {
+                schema.columns.iter().all(|column| {
+                    column_width(
+                        column.kind,
+                        &source_metadata.row_counts,
+                        source_metadata.heap_widths,
+                    ) == column_width(
+                        column.kind,
+                        &target_metadata.row_counts,
+                        target_metadata.heap_widths,
+                    )
+                })
+            });
         let append_rows = if same_columns {
             append_cli_table_rift_entries
         } else {
@@ -260,6 +264,7 @@ fn build_cli_compression_rift_impl(
             append_cli_table_width_hole_entries(
                 &mut entries,
                 CliTableWidthRiftLayout {
+                    flavor: source_metadata.flavor,
                     table_id: table_id as u8,
                     source_table_file_offset: source_table_file_offset as i64,
                     target_table_file_offset: target_table_file_offset as i64,
@@ -493,7 +498,7 @@ fn append_cli_table_width_hole_entries(
         return;
     }
 
-    let Some(schema) = table_schema(layout.table_id) else {
+    let Some(schema) = layout.flavor.table(layout.table_id) else {
         return;
     };
 
@@ -936,6 +941,7 @@ mod tests {
 
         let table = build_cli_table_width_hole_rift(
             CliTableWidthRiftLayout {
+                flavor: CliSchemaFlavor::Classic,
                 table_id: 0x02,
                 source_table_file_offset: 0x1000,
                 target_table_file_offset: 0x3000,
@@ -977,6 +983,7 @@ mod tests {
 
         let table = build_cli_table_width_hole_rift(
             CliTableWidthRiftLayout {
+                flavor: CliSchemaFlavor::Classic,
                 table_id: 0x02,
                 source_table_file_offset: 0x1000,
                 target_table_file_offset: 0x3000,
@@ -1008,6 +1015,7 @@ mod tests {
 
         let table = build_cli_table_width_hole_rift(
             CliTableWidthRiftLayout {
+                flavor: CliSchemaFlavor::Classic,
                 table_id: 0x02,
                 source_table_file_offset: 0x1000,
                 target_table_file_offset: 0x3000,
@@ -1039,6 +1047,7 @@ mod tests {
 
         let table = build_cli_table_width_hole_rift(
             CliTableWidthRiftLayout {
+                flavor: CliSchemaFlavor::Classic,
                 table_id: 0x02,
                 source_table_file_offset: 0x1000,
                 target_table_file_offset: 0x3000,

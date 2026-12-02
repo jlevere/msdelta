@@ -552,3 +552,71 @@ fn captured_native_signature_complete_apply_matches() {
         crate::pa30::pipeline_tests::assert_captured_native_pipeline(&directory);
     }
 }
+
+#[test]
+fn shared_signatures_and_locals_replay_windows_metadata_and_complete_apply() {
+    #[derive(Deserialize)]
+    struct SignatureFixture {
+        dll_sha256: String,
+        files: BTreeMap<String, String>,
+        windows_source_metadata_present: BTreeMap<String, bool>,
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/atoms/CliSharedSignaturesNative");
+    let provenance: SignatureFixture = read_json(&root.join("provenance.json"));
+    assert_eq!(provenance.dll_sha256, DLL_SHA256);
+    let read = |name: &str| verified(&root, name, &provenance.files[name]);
+
+    for (source_name, target_name) in [
+        ("plain", "shift"),
+        ("shift", "plain"),
+        ("plain", "identity"),
+        ("alias", "alias-shift"),
+    ] {
+        let case = format!("{source_name}-{target_name}");
+        let source = read(&format!("{source_name}.bin"));
+        let target = read(&format!("{target_name}.bin"));
+        let delta = read(&format!("{case}.pa30"));
+        let parsed = crate::pa30::parse(&delta).unwrap();
+        assert_eq!(
+            parsed.header.hash_alg_id as u32,
+            crate::pa30::signature::HASH_ALG_MD5
+        );
+        let pp = crate::pa30::preprocess::parse_pe_preprocess(&parsed.preprocess).unwrap();
+        let metadata = parse_cli_metadata_from_pe(&source, CliSchemaFlavor::Classic).unwrap();
+        let mut stage = read(&format!("{case}.before"));
+        let expected = read(&format!("{case}.after"));
+        assert_eq!(stage == expected, target_name == "identity");
+        transform_cli_metadata_with_rva_map(
+            &mut stage,
+            &metadata,
+            &pp.cli_map,
+            &pp.preprocess_rift,
+        );
+        assert_eq!(stage, expected, "{case}: Windows metadata stage");
+        assert_eq!(
+            crate::pa30::apply(&source, &delta).unwrap(),
+            target,
+            "{case}: final bytes"
+        );
+    }
+    // The variants differ only in the declared #~ extent. The presence flag
+    // was observed at the native metadata producer, independently of apply.
+    for (extent, present) in &provenance.windows_source_metadata_present {
+        let source = read(&format!("generic-{extent}.bin"));
+        let delta = read(&format!("generic-{extent}.pa30"));
+        let pe = crate::pe::parse::PeInfo::parse_lenient(&source).unwrap();
+        let metadata = super::metadata::source_cli_metadata_from_pe_info(
+            &source,
+            &pe,
+            CliSchemaFlavor::Classic,
+        )
+        .unwrap();
+        assert_eq!(metadata.is_some(), *present, "#~ extent {extent}");
+        assert_eq!(
+            crate::pa30::apply(&source, &delta).unwrap(),
+            read("shift.bin"),
+            "#~ extent {extent}"
+        );
+    }
+}

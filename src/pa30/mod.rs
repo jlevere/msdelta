@@ -166,35 +166,41 @@ pub(crate) fn apply_impl(reference: &[u8], delta: &[u8], verify: bool) -> Result
     let pe_ref;
     let decode_ref: &[u8] = if let Some(pp) = &pp {
         let mut r = reference.to_vec();
-        let source_metadata =
-            if managed_branch == Some(crate::pe::transform::ManagedBranch::ClassicCli) {
-                Some(crate::pe::cli::metadata::parse_cli_metadata_from_pe(
-                    &r,
-                    crate::pe::cli::schema::CliSchemaFlavor::Classic,
-                )?)
-            } else {
-                None
-            };
         // Build T(source): transform the reference exactly as genuine
         // PreProcessPEForApply does before the LZX copy stage, so copies land
         // bit-identical. PE and classic CLI stages run together in native
         // order, gated by transform flags and architecture.
-        if let Ok(src_pe) = crate::pe::parse::PeInfo::parse_lenient(&r) {
-            crate::pe::transform::build_transformed_source_with_cli(
-                &mut r,
-                &src_pe,
-                &pp.preprocess_rift,
-                parsed.header.flags as u64,
-                pp.target_info.image_base,
-                pp.target_info.time_date_stamp,
-                source_metadata
-                    .as_ref()
-                    .map(|metadata| crate::pe::atom::ClassicCliSource {
-                        metadata,
-                        map: &pp.cli_map,
-                    }),
-            );
-        }
+        let classic_cli = managed_branch == Some(crate::pe::transform::ManagedBranch::ClassicCli);
+        let source_metadata = match crate::pe::parse::PeInfo::parse_lenient(&r) {
+            Ok(src_pe) => {
+                let metadata = if classic_cli {
+                    crate::pe::cli::metadata::source_cli_metadata_from_pe_info(
+                        &r,
+                        &src_pe,
+                        crate::pe::cli::schema::CliSchemaFlavor::Classic,
+                    )?
+                } else {
+                    None
+                };
+                crate::pe::transform::build_transformed_source_with_cli(
+                    &mut r,
+                    &src_pe,
+                    &pp.preprocess_rift,
+                    parsed.header.flags as u64,
+                    pp.target_info.image_base,
+                    pp.target_info.time_date_stamp,
+                    metadata
+                        .as_ref()
+                        .map(|metadata| crate::pe::atom::ClassicCliSource {
+                            metadata,
+                            map: &pp.cli_map,
+                        }),
+                );
+                metadata
+            }
+            Err(error) if classic_cli => return Err(error),
+            Err(_) => None,
+        };
         let cli_rift = if let Some(metadata) = &source_metadata {
             crate::pe::cli::rift::build_cli_compression_rift_from_transformed_source(
                 metadata,

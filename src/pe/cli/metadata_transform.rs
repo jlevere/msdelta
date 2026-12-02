@@ -5,13 +5,13 @@ use crate::pe::cli::blob::read_compressed_u32;
 use crate::pe::cli::map::CliMapModel;
 use crate::pe::cli::metadata::{CliMetadataModel, CliStream};
 use crate::pe::cli::schema::{
-    column_width, signature_kind_for_table, table_schema, CliSchemaFlavor, ColumnKind, HeapKind,
-    SignatureKind,
+    column_width, signature_kind_for_table, CliSchemaFlavor, ColumnKind, HeapKind, SignatureKind,
 };
 use crate::pe::cli::signature::{
-    transform_classic_method_signature_blob, transform_classic_type_spec_blob,
-    transform_field_signature_blob, transform_method_signature_blob,
-    transform_property_signature_blob, transform_type_spec_blob,
+    transform_classic_method_signature_blob, transform_classic_standalone_blob,
+    transform_classic_type_spec_blob, transform_field_signature_blob,
+    transform_method_signature_blob, transform_property_signature_blob, transform_type_spec_blob,
+    CALLCONV_FIELD,
 };
 use crate::{Error, Result};
 use std::collections::BTreeSet;
@@ -45,7 +45,7 @@ pub(crate) fn transform_cli_metadata_with_rva_map(
     let mut stats = CliMetadataTransformStats::default();
 
     for table_id in 0..64u8 {
-        let Some(schema) = table_schema(table_id) else {
+        let Some(schema) = metadata.flavor.table(table_id) else {
             continue;
         };
         let row_count = metadata.row_counts[table_id as usize] as usize;
@@ -78,13 +78,13 @@ pub(crate) fn transform_cli_metadata_with_rva_map(
                     break;
                 };
 
-                // A blob-heap column whose table carries a remappable signature
-                // (per the genuine column-descriptor kinds) -- queue it for the
-                // signature walk after the table pass.
+                // Queue the original heap offset before mapping the row. In classic
+                // metadata even a non-signature column can be the first owner.
                 if value != 0
                     && matches!(column.kind, ColumnKind::Heap(HeapKind::Blob))
-                    && signature_kind_for_table(table_id)
-                        .is_some_and(|k| k != SignatureKind::NoTypeRemap)
+                    && (metadata.flavor == CliSchemaFlavor::Classic
+                        || signature_kind_for_table(table_id)
+                            .is_some_and(|k| k != SignatureKind::NoTypeRemap))
                 {
                     signature_blobs.insert((table_id, value));
                 }
@@ -117,7 +117,13 @@ pub(crate) fn transform_cli_metadata_with_rva_map(
         }
     }
 
-    for (table_id, blob_offset) in signature_blobs {
+    let mut signatures: Vec<_> = signature_blobs.into_iter().collect();
+    if metadata.flavor == CliSchemaFlavor::Classic {
+        // Stable sorting preserves table order for owners of the same offset.
+        signatures.sort_by_key(|&(_, offset)| offset);
+        signatures.dedup_by_key(|(_, offset)| *offset);
+    }
+    for (table_id, blob_offset) in signatures {
         stats.signature_blob_rewrites += transform_signature_blob_at_source_offset(
             image,
             metadata,
@@ -144,10 +150,6 @@ pub(crate) fn transform_cli4_metadata(
     Ok(transform_cli_metadata(image, metadata, cli_map))
 }
 
-/// `IMAGE_CEE_CS_CALLCONV_FIELD` -- a MemberRef whose signature starts with this
-/// is a field reference, otherwise a method reference (ECMA-335 II.23.2.3/.4).
-const CALLCONV_FIELD: u8 = 0x06;
-
 fn transform_signature_blob_at_source_offset(
     image: &mut [u8],
     metadata: &CliMetadataModel,
@@ -166,11 +168,19 @@ fn transform_signature_blob_at_source_offset(
             Some(SignatureKind::MethodSig) => {
                 return transform_classic_method_signature_blob(blob, cli_map)
             }
-            Some(SignatureKind::MemberRefSig) if blob.first().copied() != Some(CALLCONV_FIELD) => {
+            Some(SignatureKind::FieldSig | SignatureKind::MemberRefSig)
+                if blob.first().copied() == Some(CALLCONV_FIELD) =>
+            {
+                return transform_classic_type_spec_blob(&mut blob[1..], cli_map)
+            }
+            Some(SignatureKind::MemberRefSig) => {
                 return transform_classic_method_signature_blob(blob, cli_map)
             }
             Some(SignatureKind::TypeSpecSig) => {
                 return transform_classic_type_spec_blob(blob, cli_map)
+            }
+            Some(SignatureKind::StandAloneSig) => {
+                return transform_classic_standalone_blob(blob, cli_map)
             }
             _ => {}
         }
@@ -179,10 +189,6 @@ fn transform_signature_blob_at_source_offset(
         Some(SignatureKind::FieldSig) => transform_field_signature_blob(blob, cli_map),
         Some(SignatureKind::MethodSig) => transform_method_signature_blob(blob, cli_map),
         Some(SignatureKind::MemberRefSig) => transform_member_ref_signature_blob(blob, cli_map),
-        // KNOWN MISMATCH: genuine walks StandAloneSig with its own kind-9 grammar
-        // (LocalVarSig: `0x07 count locals`); we currently reuse the method-sig
-        // walk. Fixing this is part of the per-kind blob walker (see
-        // managed-tail-diagnosis). Left as-is to preserve current decode results.
         Some(SignatureKind::StandAloneSig) => transform_method_signature_blob(blob, cli_map),
         Some(SignatureKind::PropertySig) => transform_property_signature_blob(blob, cli_map),
         Some(SignatureKind::TypeSpecSig) => transform_type_spec_blob(blob, cli_map),
@@ -430,6 +436,19 @@ mod tests {
         // Table columns use the TypeRef map; the native classic signature
         // path uses the independently different TypeDef map for this tag.
         assert_fixture_was_transformed(&fixture.image, fixture.blob_start, stats, 6);
+    }
+
+    #[test]
+    fn classic_method_and_member_ref_share_one_signature_rewrite() {
+        let mut fixture = metadata_transform_fixture(CliSchemaFlavor::Classic);
+        // MemberRef.Signature points to the same source blob as MethodDef.Signature.
+        fixture.metadata.row_counts[0x0a] = 1;
+        fixture.metadata.row_sizes[0x0a] = 6;
+        fixture.metadata.table_file_offsets[0x0a] = Some(0x40);
+        put_u16(&mut fixture.image, 0x44, 1);
+        let stats = transform_cli_metadata(&mut fixture.image, &fixture.metadata, &fixture.cli_map);
+        assert_eq!(stats.signature_blob_rewrites, 1);
+        assert_eq!(fixture.image[fixture.blob_start + 5], (6 << 2) | 1);
     }
 
     #[test]

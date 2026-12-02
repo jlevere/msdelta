@@ -1115,8 +1115,8 @@ const MODRM_0F: [u8; 256] = [
 ];
 
 /// Immediate-size kind per 1-byte opcode (`iVar17` table at base 0x200).
-/// 0 = none, 1 = imm8, 2 = imm16/32 (operand-size sensitive), 3 = moffs-addr,
-/// 4 = imm16/32/64 (MOV imm, REX.W => imm64), 5 = imm16/32 + reljmp marker,
+/// 0 = none, 1 = imm8, 2 = fixed imm16, 3 = moffs-addr,
+/// 4 = imm16/32/64 (MOV imm, REX.W => imm64), 5 = operand-size-sensitive imm16/32,
 /// 6/7 = group F6/F7 (imm present only for /0 /1 = TEST).
 const IMM_1B: [u8; 256] = [
     0, 0, 0, 0, 1, 5, 0, 0, 0, 0, 0, 0, 1, 5, 0, 0, 0, 0, 0, 0, 1, 5, 0, 0, 0, 0, 0, 0, 1, 5, 0, 0,
@@ -1203,10 +1203,8 @@ fn disasm_amd64(code: &[u8]) -> DisasmInsn {
             stop!(pos);
         }
     }
-    // Opcode: 1-byte, or 0F-escaped 2-byte. (0F 38 / 0F 3A three-byte maps fall
-    // through the 0F table; their ModRM/immediate forms are length-equivalent
-    // to a normal 0F ModRM op for the purposes of this decoder, matching the
-    // genuine table which assigns them ModRM kind 2 / no-immediate.)
+    // The delta length decoder stops at the 0F 38 and 0F 3A escapes.
+    // The next step starts at the third opcode byte.
     let (modrm_kind, imm_kind) = if code[pos] == 0x0f {
         pos += 1;
         if pos >= avail {
@@ -1330,7 +1328,14 @@ fn disasm_amd64(code: &[u8]) -> DisasmInsn {
             }
             pos += 1;
         }
-        2 | 5 => {
+        2 => {
+            // RET near/far with stack adjustment always consumes a 16-bit count.
+            if avail - pos < 2 {
+                stop!(pos);
+            }
+            pos += 2;
+        }
+        5 => {
             // imm16 with 0x66, else imm32.
             let n = if opsize16 { 2 } else { 4 };
             if avail - pos < n {
@@ -1436,14 +1441,17 @@ pub(crate) fn transform_disasm_x64(output: &mut [u8], pe: &PeInfo, rift: &RiftTa
             if insn.remap {
                 let fpos = off + insn.field_off as usize;
                 if fpos + 4 <= output.len() {
-                    let old_disp =
-                        i32::from_le_bytes(output[fpos..fpos + 4].try_into().unwrap()) as i64;
-                    let next_rva = rva + len;
-                    let base = map_rva(rift, next_rva);
-                    let mapped = map_rva(rift, next_rva + old_disp);
-                    let new_disp = mapped - base;
+                    let old_disp = i32::from_le_bytes(output[fpos..fpos + 4].try_into().unwrap());
+                    // Compute the destination in the source's 32-bit RVA space
+                    // before selecting its rift interval. The new rel32 spans
+                    // the two mapped RVAs in the target.
+                    let next = SrcRva((rva + len) as u32);
+                    let destination = SrcRva(next.0.wrapping_add_signed(old_disp));
+                    let base = super::addr::map_rva(rift, next);
+                    let mapped = super::addr::map_rva(rift, destination);
+                    let new_disp = mapped.0.wrapping_sub(base.0) as i32;
                     if new_disp != old_disp {
-                        output[fpos..fpos + 4].copy_from_slice(&(new_disp as i32).to_le_bytes());
+                        output[fpos..fpos + 4].copy_from_slice(&new_disp.to_le_bytes());
                         changed += 1;
                     }
                 }
@@ -1832,6 +1840,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn amd64_rel32_wraps_before_selecting_the_rift_interval() {
+        let mut image = synthetic_transform_pe(true, PeMachine::Amd64, None);
+        let mut pe = PeInfo::parse_lenient(&image).unwrap();
+        pe.data_directories[DataDirectoryKind::Exception.index()] = (0x2100, 12);
+        put_u32(&mut image, 0x300, 0x2000);
+        put_u32(&mut image, 0x304, 0x2005);
+        image[0x200] = 0xe8;
+        // From next RVA 0x2005, a displacement of -0x2015 reaches 0xfffffff0.
+        image[0x201..0x205].copy_from_slice(&(-0x2015i32).to_le_bytes());
+        let rift = RiftTable {
+            entries: vec![crate::lzx::rift::RiftEntry {
+                source: 0xffff0000,
+                target: 0xffff0010,
+            }],
+        };
+        assert_eq!(transform_disasm_x64(&mut image, &pe, &rift), 1);
+        assert_eq!(&image[0x201..0x205], &(-0x2005i32).to_le_bytes());
+    }
+
     /// Pin the amd64 length-disassembler against the representative opcode forms
     /// the `.pdata`-driven DisasmX64 pass walks: RIP-relative CALL/LEA/MOV (the
     /// remap sites), rel32 branches, multi-byte NOP padding, SIB/disp forms and
@@ -1857,6 +1885,10 @@ mod tests {
         assert_eq!(c(&[0xe9, 0, 0, 0, 0]), (5, 1, true));
         // 0F 8x near Jcc (rel32): len 6, field at +2, remap.
         assert_eq!(c(&[0x0f, 0x84, 0, 0, 0, 0]), (6, 2, true));
+        // RET imm16, including a REX prefix and trailing bytes from the next instruction.
+        for opcode in [0xc2, 0xca] {
+            assert_eq!(c(&[0x41, opcode, 0x34, 0x12, 0x90, 0x90]), (4, 0xff, false));
+        }
         // rel8 short JMP EB: len 2, no remap.
         assert_eq!(c(&[0xeb, 0x00]), (2, 0xff, false));
         // 5-byte multi-byte NOP 0F 1F 44 00 00 (table kind 1 stops after opcode,

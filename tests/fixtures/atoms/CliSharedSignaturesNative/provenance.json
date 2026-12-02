@@ -1,0 +1,45 @@
+{
+  "dll_sha256": "ac96e0c3bfd052c3391a49e5fe4586969fb032a920b9f564dadffd8b5f4358eb",
+  "harness_sha256": "40d8f5ce07402f8993642cc7cbb6402d92888aa120cdb1fb6d5a9c4a2fc46c6f",
+  "windows_build": "26100.32230",
+  "assembler": "Microsoft .NET Framework v4.0.30319 ilasm.exe /dll",
+  "variants": {
+    "plain": "signatures.il",
+    "shift": "Insert two empty classes Extra1 and Extra2 before A.",
+    "identity": "Change Control from ldc.i4.0 to ldc.i4.1.",
+    "alias": "In plain, add a literal string field with the six bytes 07 02 12 08 12 0c. ILAsm interns it with the first StandAloneSig.",
+    "alias-shift": "Apply the two-class insertion to alias.",
+    "table-bounds": "Insert one empty generic class G<T> before A. In three copies, declare a #~ size of 366, 367, or 368 bytes; retain all physical bytes. Windows target is shift.bin."
+  },
+  "files": {
+    "plain.bin": "783bb5f6dd12e8c26e5f87ff7d9c6b044cb31f306ed78a4f63ba90efe02caf9b",
+    "shift.bin": "fcb01cf31d41346d0abe1069c42207ba6e0194a7ee28f7bb2576b60f0c7ded8f",
+    "plain-shift.pa30": "fd2f4cc2360ba99078f5d73d54b98146998812c2e920bfac38ef1f4885470952",
+    "plain-shift.before": "f41e8b12938358eea1990bfb7ad819c7e71d3c19ef3d4ed007060bd15905b0e3",
+    "plain-shift.after": "db87177676c2fd5550deb39c38d00daaa6cebd8de5b2d0be88c3a2d48a60bb1c",
+    "shift-plain.pa30": "c97da8bb334850a37b189096a2a0f9e78955214f06b6998698668ceecd620250",
+    "shift-plain.before": "1ebdff77173e4a6d6d0200f319b9cb0ffca292440a63bc9088279fe865f5530c",
+    "shift-plain.after": "a614921aa00764335219f5e597f8024507b7bcdc9066dc70f5060a8728c171ca",
+    "identity.bin": "c32d15ba3504547def5e917854c5b837189809fbf7738fe6edcc840d66a74a47",
+    "plain-identity.pa30": "22f3290b3514b2e9540ac86eb95433fb4784945e394e27861b25a1f00e83d865",
+    "plain-identity.before": "783bb5f6dd12e8c26e5f87ff7d9c6b044cb31f306ed78a4f63ba90efe02caf9b",
+    "plain-identity.after": "783bb5f6dd12e8c26e5f87ff7d9c6b044cb31f306ed78a4f63ba90efe02caf9b",
+    "signatures.il": "ab3ba8e5383685f0f69d816622bd692393b312edacdf6168fa822e6b74ebdf10",
+    "alias.bin": "5c75246bf9bc38e6643bb39d8dca6e2eb9e279507365afbf5402e8d80af85658",
+    "alias-shift.bin": "ba0f117fca1cf5e02f2762b392ca7f1e784808b03f238d12a9ada7651e783d7e",
+    "alias-alias-shift.pa30": "d5fb115ab2008d2250360ef956af1546d0d84e47b816b64aef03226a43462303",
+    "alias-alias-shift.before": "a1c804d810680b887b23f4691f6511b9c74ece29c7c4638e00c4983b7f59094c",
+    "alias-alias-shift.after": "d927d8d07f84f7d83f77777dc7e8246ba9d3dcf15f350195004706c27499e0db",
+    "generic-366.bin": "96df4053d2bd9b8aa6afd88a7458fe36668532c138cbb976a6ee0489fd148ee0",
+    "generic-366.pa30": "066ce304121419bf27778ffbd5df2751c6b2e5987025aad0868439df73a09de8",
+    "generic-367.bin": "dd17a6c8a323dfe02e5212f58538656a1f0d943eb7bca55247d536bad0b95ce3",
+    "generic-367.pa30": "e4b12eef0e970781f4fada8c15bc08fba7221c6f61483e61a69d5b6439097af8",
+    "generic-368.bin": "c4d5ef47cddab1df485736ac69c0495bb3b6aaac088d1b20369955c4933f89e7",
+    "generic-368.pa30": "788c2da8b13461310bad439663a65de56cc0a6f12bb2b09b87784290e164e45f"
+  },
+  "windows_source_metadata_present": {
+    "366": false,
+    "367": false,
+    "368": true
+  }
+}
