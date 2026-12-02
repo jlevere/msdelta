@@ -45,14 +45,6 @@ pub(crate) fn transform_classic_method_signature_blob(
     blob: &mut [u8],
     cli_map: &CliMapModel,
 ) -> usize {
-    if blob
-        .first()
-        .is_some_and(|byte| byte & IMAGE_CEE_CS_CALLCONV_GENERIC != 0)
-    {
-        // Generic method arity has a separate grammar from a generic type
-        // appearing in an ordinary method signature. Its native walk is open.
-        return transform_method_signature_blob(blob, cli_map);
-    }
     let mut transformer = SignatureTransformer::new(blob, cli_map);
     transformer.dialect = SignatureDialect::ClassicPa30;
     transformer.transform_method_signature();
@@ -149,16 +141,22 @@ impl<'a> SignatureTransformer<'a> {
         let Some(call_conv) = self.read_byte() else {
             return Walk::StopBlob;
         };
-        if call_conv & IMAGE_CEE_CS_CALLCONV_GENERIC != 0 && self.read_compressed().is_none() {
+        // Classic PA30 takes the first compressed integer after the convention
+        // as its count even on generic methods. The type walk then starts at
+        // the parameter-count encoding. CLI4/compatibility skips generic arity.
+        if self.dialect == SignatureDialect::LegacyCompatibility
+            && call_conv & IMAGE_CEE_CS_CALLCONV_GENERIC != 0
+            && self.read_compressed().is_none()
+        {
             return Walk::StopBlob;
         }
-        let Some(param_count) = self.read_compressed().map(|value| value.0) else {
+        let Some(count) = self.read_compressed().map(|value| value.0) else {
             return Walk::StopBlob;
         };
         if self.transform_param() == Walk::StopBlob {
             return Walk::StopBlob;
         }
-        for _ in 0..param_count {
+        for _ in 0..count {
             if self.transform_param() == Walk::StopBlob {
                 return Walk::StopBlob;
             }
@@ -507,7 +505,6 @@ mod tests {
         cli_map.tables[table::TYPE_DEF as usize] = rift(&[(3, 6)]);
         let reference = (3 << 2) | 1;
         for signature in [
-            vec![0x10, 1, 1, ELEMENT_TYPE_VOID, ELEMENT_TYPE_CLASS, reference],
             vec![
                 0,
                 1,

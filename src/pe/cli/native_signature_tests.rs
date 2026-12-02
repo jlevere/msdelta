@@ -698,3 +698,68 @@ fn compressed_token_widths_match_windows_stage_and_final_bytes() {
         );
     }
 }
+
+#[test]
+fn generic_method_arity_matches_windows_metadata_stage_and_final_bytes() {
+    #[derive(Deserialize)]
+    struct ArityCase {
+        files: BTreeMap<String, String>,
+    }
+
+    #[derive(Deserialize)]
+    struct ArityFixture {
+        dll_sha256: String,
+        recipe: String,
+        recipe_sha256: String,
+        cases: BTreeMap<String, ArityCase>,
+    }
+
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = repo.join("tests/fixtures/atoms/CliMethodArityNative");
+    let fixture: ArityFixture = read_json(&root.join("provenance.json"));
+    assert_eq!(fixture.dll_sha256, DLL_SHA256);
+    verified(repo, &fixture.recipe, &fixture.recipe_sha256);
+
+    for owner in ["MethodDef", "MemberRef"] {
+        for direction in ["base-to-shift", "shift-to-base", "base-to-arity-only"] {
+            let name = format!("{owner}/{direction}");
+            let case = &fixture.cases[&name];
+            let directory = root.join(&name);
+            let read = |file: &str| verified(&directory, file, &case.files[file]);
+            let source = read("source.bin");
+            let delta = read("delta.pa30");
+            let parsed = crate::pa30::parse(&delta).unwrap();
+            assert_eq!(
+                parsed.header.hash_alg_id as u32,
+                crate::pa30::signature::HASH_ALG_MD5
+            );
+            let pp = crate::pa30::preprocess::parse_pe_preprocess(&parsed.preprocess).unwrap();
+            let native_map = native_pairs(&read("typedef-map.bin"));
+            assert_eq!(
+                rust_pairs(&pp.cli_map.tables[table::TYPE_DEF as usize]),
+                native_map
+            );
+            assert_eq!(native_map.is_empty(), direction == "base-to-arity-only");
+
+            let metadata = parse_cli_metadata_from_pe(&source, CliSchemaFlavor::Classic).unwrap();
+            let mut actual = read("metadata.before");
+            let expected = read("metadata.after");
+            transform_cli_metadata_with_rva_map(
+                &mut actual,
+                &metadata,
+                &pp.cli_map,
+                &pp.preprocess_rift,
+            );
+            let first = actual.iter().zip(&expected).position(|(a, b)| a != b);
+            assert!(
+                first.is_none() && actual.len() == expected.len(),
+                "{name}: Windows metadata stage first mismatch at {first:x?}"
+            );
+            assert_eq!(
+                crate::pa30::apply(&source, &delta).unwrap(),
+                read("target.bin"),
+                "{name}: final bytes"
+            );
+        }
+    }
+}

@@ -264,6 +264,27 @@ exercised crossings between two and four bytes and between one and four. This
 rule describes the classic embedded type tokens exercised here. [Windows capture recipe](../lab/cli-signatures/grammar/capture-token-width.ps1) ·
 [Regression test](../src/pe/cli/native_signature_tests.rs)
 
+### Generic method arity
+
+For a generic method, the signature header carries the calling convention,
+compressed generic arity, and compressed parameter count. The classic PA30
+walker uses the first compressed integer after the convention as its count.
+It then starts interpreting types at the parameter-count encoding, with a
+budget of that first integer plus one type entry.
+
+Windows showed the effect on both method definitions and member references.
+In the three-parameter probe, the source signature starts with `10 <arity> 03`.
+The apparent first type byte, `03`,
+consumes a slot. The remaining slots can reach the return and the parameters.
+With a TypeDef map that adds one to the tested RIDs, the source type tokens
+`08 0c 10 14` become `0c 0c 10 14` at arity one and `0c 10 14 14` at
+arity three. Arity four reaches all four tokens. An arity of 128, encoded as
+`80 80`, also reached all four. With zero or one declared parameter the
+tested generic signatures received no token rewrites. At arity one, a parameter
+count of 14 let Windows rewrite only the return token. Counts of 15 and 16
+let it rewrite the return and first parameter. An arity-only control with
+fixed TypeDef RIDs received no rewrites. [Windows stage buffers, maps, and per-signature byte changes](../tests/fixtures/atoms/CliMethodArityNative/provenance.json)
+
 ### Worked example from the x86 management DLL
 
 In `Microsoft.Management.Infrastructure.Native.dll`, source `MethodDef` row
@@ -317,9 +338,9 @@ assemblies. [Windows regression test](../src/pe/cli/native_signature_tests.rs)
 
 Putting the target's row number into the source signature lets this patch copy
 the byte directly. Improving copy reuse is a plausible encoder rationale.
-Microsoft's reason for the first-local behavior is unknown. Generic method
-arity, nested function-pointer signatures, and modifier-token mapping remain
-only partially characterized. For the other two tag values, the Rust signature
+Microsoft's reason for the first-local behavior is unknown. Nested
+function-pointer signatures and modifier-token mapping remain only partially
+characterized. For the other two tag values, the Rust signature
 walker maps tag 2 through `TypeSpec` and preserves tag 3. The x86 example
 establishes an equal-width, tag-0 rewrite. The controlled width crossings
 above establish what happens when the mapped value grows or shrinks.
