@@ -1,4 +1,4 @@
-# Managed PE delta format
+# PA30 managed PE delta format
 
 CLI denotes the Common Language Infrastructure metadata and IL in a managed PE.
 Classic CLI and CLI4 select different metadata schemas. The file type selects
@@ -178,6 +178,121 @@ transformed source, or its length if there is no such pair. [Rift construction](
 The decoder merges CLI and PE copy-map entries by their input coordinate
 (target file offset), preserving the ordering of equal keys. It then applies the reference-length origin shift
 for the decompressor. [Copy-map composition](../src/pa30/copy_map.rs)
+
+## Classic PA30 metadata rewriting
+
+The metadata transform (flag `0x8000`) edits a working copy of the source PE.
+Its inputs are the source metadata layout and the patch's maps for heaps,
+tables, and RVAs. Its output is a byte buffer that later PE stages and
+PseudoLzx can read. A metadata row ID (RID), an offset into the `#Blob` heap,
+and a file offset are three different coordinates. Only the last one identifies
+a byte in that buffer. The Windows observations below are from Server 2025
+build `26100.32230`, using the system `msdelta.dll`.
+
+### When the source contributes metadata
+
+Compute each table's extent from the row count and the column widths for the
+selected schema. The classic `GenericParam` row has a trailing `Kind` column
+after `Number`, `Flags`, `Owner`, and `Name`. Its width is that of a
+`TypeDefOrRef` coded index. CLI4 uses the four-column layout. If the computed
+rows extend past the declared end of the source `#~` stream, classic apply
+uses an empty source metadata object. It skips the source CLI rewrites and
+contributes no CLI copy-map entries. PE preprocessing and patch application
+continue. [Schema](../src/pe/cli/schema.rs) · [Source layout reader](../src/pe/cli/metadata.rs)
+
+**Windows observation.** Three copies of an assembly with one `GenericParam`
+row differed only in the declared `#~` length. All physical bytes were present.
+The four-column layout occupied 366 bytes including the table-stream header
+and row counts. The classic trailing column needed two more. At lengths 366
+and 367 Windows supplied an empty source metadata object and zero CLI copy-map
+entries. At 368 it supplied source metadata and 16 entries. This experiment
+establishes the extent boundary for this assembly. Other stream-header errors
+require their own evidence. [Inputs, native patches, and observed presence flags](../tests/fixtures/atoms/CliSharedSignaturesNative/provenance.json)
+
+### Which bytes a signature rewrite owns
+
+While processing a blob-index column, retain its original nonzero heap offset
+before mapping the index stored in the row. Read the signature at the source
+heap base plus that original offset. A compressed length prefix gives the size
+of the following payload. Process each distinct offset once, using the first
+owner in metadata table order to select the grammar. A constant can therefore
+claim a blob without changing its contents. [Metadata transform](../src/pe/cli/metadata_transform.rs)
+
+| Form | Classic apply behavior supported by the captures |
+|---|---|
+| Shared method or field signature | A definition and a member reference can point to the same blob. Both row indexes can be mapped, but a type token in the shared payload receives one rewrite. A field signature starts with `06` and describes one type. |
+| Method return or parameter | In the tested ordinary methods, a bare `VOID` return leaves subsequent parameter tokens untouched. A `PTR VOID` (`0f 01`) completes one type, and the next parameter remains eligible for rewriting. |
+| Standalone local signature | After `LOCAL_SIG` (`07`) and the compressed local count, visit the first local type. Windows rewrote only the first token for locals `(A, B)` and `(B, A)`. For `(int32, A, B)` both class tokens stayed unchanged. For `(A[], B)` it rewrote the element type of the first local. |
+| Embedded `CLASS` or `VALUETYPE` token | Read the compressed value, split off its low two tag bits, map the remaining RID, and restore the tag. In classic signature probes, moving `TypeDef` rows moved tokens with tag 0 or 1. Moving only `TypeRef` rows left the tested tag-1 tokens unchanged. Ordinary coded-index **columns** use the column schema's tag-to-table mapping. |
+
+The shared-blob control makes ownership visible. The assembler interned a
+literal string constant and the first local signature at the same heap offset.
+Windows preserved their shared bytes, even though the first local's RID moved.
+Removing the constant let Windows rewrite that token. These outcomes support
+the first-owner rule. Sorting offsets and discarding later owners is the
+decoder's way to reproduce it. [Controlled assemblies](../tests/fixtures/atoms/CliSharedSignaturesNative/) ·
+[Independent table-movement captures](../tests/fixtures/atoms/CliSignatureGrammarNative/)
+
+### Worked example from the x86 management DLL
+
+In `Microsoft.Management.Infrastructure.Native.dll`, source `MethodDef` row
+223 describes `BuildCatchObjectHelper`. Follow its third parameter through
+metadata preprocessing and a target copy. Byte values and file offsets below
+are hexadecimal. Row IDs and lengths are decimal.
+
+1. **Locate the token.** The row's signature index is `0xa4f`. The source
+   `#Blob` heap starts at file offset `0x1bf40`, so its length prefix is at
+   `0x1c98f`. The prefix `13` introduces 19 payload bytes. The method header
+   `00 04 08` gives the default calling convention, four parameters, and an
+   `int32` return. After the first parameter, the second is `0f 01` (`void*`).
+   The third starts with `0f 11` (pointer to a value type), followed at
+   `0x1c99b` by `89 44`.
+2. **Map the row.** Decode the two-byte integer as
+   `((0x89 & 0x3f) << 8) | 0x44 = 0x944`. Its tag is 0 and its RID is
+   `0x944 >> 2 = 593`, the source `TypeDef` row for `_s_HandlerType`. The
+   Windows capture of the `TypeDef` map has consecutive anchors `(419, 425)`
+   and `(597, 604)`. RID 593 lies in the first interval, so add
+   `425 − 419 = 6`. Target RID 599 names the same type. Reassemble the coded
+   value as `(599 << 2) | 0 = 0x95c`, which still fits in two bytes.
+3. **Check the native write.** Immediately before the metadata stage Windows
+   had `89 44` at source offsets `0x1c99b..0x1c99c` inclusive. Immediately
+   afterward it had `89 5c`. The transformed source passed to decompression
+   still contained `5c` at `0x1c99c`. Ending the walk at the preceding
+   `void*` would leave the old low byte `44` there.
+4. **Follow the copy.** Decoding this patch in Rust gives a 40-byte
+   `SOURCE_COPY` starting at target file offset `0x1caab`. The reference is
+   `0x36740` bytes long. At target offset `0x1cab8`, the virtual position is
+   `0x36740 + 0x1cab8 = 0x531f8`. The captured copy-map anchor
+   `(0x520a8, 0x1b84c)` gives a displacement of `−0x3685c` up to the next
+   anchor at `0x57733`. Thus this byte comes from transformed-source file offset
+   `0x531f8 − 0x3685c = 0x1c99c`. Windows' final target contains `5c` at
+   `0x1cab8`. [PA30 copy semantics](pa30-copy-semantics.md)
+
+The same DLL also illustrates shared ownership. `Field` row 488 and
+`StandAloneSig` row 342 both refer to heap offset `0x1dfe`. Its field
+signature contains a pointer to a value type. Windows changed that token
+from `84 bc` to `84 d4` (RID 303 to 309). Applying the same map again for
+the second owner would produce `84 ec`.
+
+**Evidence and limits.** The Windows stage buffers, table and copy maps, and
+complete target are direct observations. The grammar walk, interval arithmetic,
+and decoded copy instruction explain how to reproduce those bytes. Applying
+the original Windows-created patch in Rust verified its embedded MD5
+(`c61ef71b755ddd278f1d5d54c0e8ce09`) and matched all 223,136 target bytes.
+The private patch has SHA-256
+`0c27922658125143dc7e09458c1ebe9b22c6e983600b70608ddaf47414ae512b`.
+The redistributable fixtures replay the corresponding behaviors on small
+assemblies. [Windows regression test](../src/pe/cli/native_signature_tests.rs)
+
+Putting the target's row number into the source signature lets this patch copy
+the byte directly. Improving copy reuse is a plausible encoder rationale.
+Microsoft's reason for the first-local behavior is unknown. Generic method
+arity, nested function-pointer signatures, and modifier-token mapping remain
+only partially characterized. For the other two tag values, the Rust signature
+walker maps tag 2 through `TypeSpec` and preserves tag 3. It also preserves
+the encoded width and leaves a token in place if the mapped value would
+require more bytes. The x86 example establishes an equal-width, tag-0 rewrite.
+[Signature walker](../src/pe/cli/signature.rs)
 
 ## Encoder map construction
 
