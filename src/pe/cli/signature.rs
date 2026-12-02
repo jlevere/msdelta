@@ -1,6 +1,8 @@
 //! CLI signature blob token remapping.
 
-use crate::pe::cli::blob::{read_compressed_u32, write_compressed_u32_preserving_width};
+use crate::pe::cli::blob::{
+    compressed_u32_width, read_compressed_u32, write_compressed_u32_preserving_width,
+};
 use crate::pe::cli::map::CliMapModel;
 use crate::pe::cli::schema::{table, CodedIndexKind};
 
@@ -310,8 +312,19 @@ impl<'a> SignatureTransformer<'a> {
             return false;
         };
         let mapped = self.map_type_def_or_ref(raw);
-        if mapped != raw
-            && write_compressed_u32_preserving_width(&mut self.blob[start..], width, mapped)
+        if mapped == raw {
+            return true;
+        }
+        let field = &mut self.blob[start..start + width];
+        // The cursor already consumed the source field. Classic apply writes
+        // the shortest mapped encoding that fits, preserving any trailing
+        // source bytes and the starting offset of the next signature element.
+        let write_width = match self.dialect {
+            SignatureDialect::ClassicPa30 => compressed_u32_width(mapped),
+            SignatureDialect::LegacyCompatibility => Some(width),
+        };
+        if write_width
+            .is_some_and(|size| write_compressed_u32_preserving_width(field, size, mapped))
         {
             self.rewrites += 1;
         }

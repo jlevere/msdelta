@@ -31,6 +31,16 @@ pub(crate) fn read_compressed_u32(input: &[u8]) -> Result<(u32, usize)> {
     ))
 }
 
+/// The shortest CLI encoding. Values above 29 bits have no encoding.
+pub(crate) fn compressed_u32_width(value: u32) -> Option<usize> {
+    match value {
+        0..=0x7f => Some(1),
+        0x80..=0x3fff => Some(2),
+        0x4000..=0x1fff_ffff => Some(4),
+        _ => None,
+    }
+}
+
 pub(crate) fn write_compressed_u32_preserving_width(
     output: &mut [u8],
     width: usize,

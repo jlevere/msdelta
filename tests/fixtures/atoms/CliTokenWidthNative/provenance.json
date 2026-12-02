@@ -1,0 +1,194 @@
+{
+  "windows_build": "26100.32230",
+  "dll_sha256": "ac96e0c3bfd052c3391a49e5fe4586969fb032a920b9f564dadffd8b5f4358eb",
+  "harness_sha256": "40d8f5ce07402f8993642cc7cbb6402d92888aa120cdb1fb6d5a9c4a2fc46c6f",
+  "recipe": "lab/cli-signatures/grammar/capture-token-width.ps1",
+  "files": {
+    "low.bin": "9ce20d5d56518d3328cf8ec39f085cd8de22d7b91f9b9769941dbe6eb19c608e",
+    "high.bin": "c8f244b5bebd3e7f231261317739ae6bbc7ba1ce48f2e72a2c2dc44b8f5fe831",
+    "low-to-high.pa30": "0469dbc92e9040cbf65e4279c552a465d5fefc388e4a0c35a3944fbf0e4a65ec",
+    "low-to-high.before": "2407d17ac1c5cc3b235f674974dbc74a97a1ffbdcd8cd461e5100d15bac86adf",
+    "low-to-high.after": "8209f8eddccece1a3ae26c5fe51b59f5a1ba6f136fafb2477c436dd842a4db1a",
+    "high-to-low.pa30": "6a53593d37a3dc2cdf14217ea9b1ff4bfc91670390c68eaecac8ccb41bf03d0c",
+    "high-to-low.before": "dd555f0a1e20cc04c1a812c7f8aab128798da09faae6d8a401930d56b0a21800",
+    "high-to-low.after": "5d4c13398042a36ccc490353381d931c0e35debefba013e66f6d258102a10978"
+  },
+  "observations": [
+    {
+      "direction": "low-to-high",
+      "padding_types": 28,
+      "inserted_types": 1,
+      "typedef_map": [
+        [
+          0,
+          0
+        ],
+        [
+          30,
+          31
+        ]
+      ],
+      "method": "Visit",
+      "payload_file_offset": 1650,
+      "before": "000308127c1280801278",
+      "after": "000308127c128084127c",
+      "target": "000308128080128084127c",
+      "stage_before_sha256": "2407d17ac1c5cc3b235f674974dbc74a97a1ffbdcd8cd461e5100d15bac86adf",
+      "stage_after_sha256": "8209f8eddccece1a3ae26c5fe51b59f5a1ba6f136fafb2477c436dd842a4db1a"
+    },
+    {
+      "direction": "high-to-low",
+      "padding_types": 28,
+      "inserted_types": 1,
+      "typedef_map": [
+        [
+          0,
+          0
+        ],
+        [
+          31,
+          30
+        ]
+      ],
+      "method": "Visit",
+      "payload_file_offset": 1675,
+      "before": "000308128080128084127c",
+      "after": "000308127c801280801278",
+      "target": "000308127c1280801278",
+      "stage_before_sha256": "dd555f0a1e20cc04c1a812c7f8aab128798da09faae6d8a401930d56b0a21800",
+      "stage_after_sha256": "5d4c13398042a36ccc490353381d931c0e35debefba013e66f6d258102a10978"
+    },
+    {
+      "direction": "low-to-high",
+      "padding_types": 28,
+      "inserted_types": 2,
+      "typedef_map": [
+        [
+          0,
+          0
+        ],
+        [
+          30,
+          32
+        ]
+      ],
+      "method": "Visit",
+      "payload_file_offset": 1650,
+      "before": "000308127c1280801278",
+      "after": "000308127c1280881278",
+      "target": "000308128084128088128080",
+      "stage_before_sha256": "bad0d525d46494966879bba386afa71e0262316331856529224b288a63fbab2c",
+      "stage_after_sha256": "616acdc6ee43768a9952fb17b1664f9d640183a9b354ec9e515d4a6d52db2d2e"
+    },
+    {
+      "direction": "high-to-low",
+      "padding_types": 28,
+      "inserted_types": 2,
+      "typedef_map": [
+        [
+          0,
+          0
+        ],
+        [
+          32,
+          30
+        ]
+      ],
+      "method": "Visit",
+      "payload_file_offset": 1699,
+      "before": "000308128084128088128080",
+      "after": "000308127c84128080127880",
+      "target": "000308127c1280801278",
+      "stage_before_sha256": "9c9c5b9abf8167188714fbe7451dc8d7daec614a885f8d12c13a0d0718db2e97",
+      "stage_after_sha256": "db8a7a9bc58f3c8e61eefd2cc2ee0c5275ac50ebb30920d8184fc404a79a98b1"
+    },
+    {
+      "direction": "low-to-high",
+      "padding_types": 4092,
+      "inserted_types": 2,
+      "typedef_map": [
+        [
+          0,
+          0
+        ],
+        [
+          4094,
+          4096
+        ]
+      ],
+      "method": "Visit",
+      "payload_file_offset": 90019,
+      "before": "00030812bffc12c000400012bff8",
+      "after": "00030812bffc12c000400812bff8",
+      "target": "00030812c000400412c000400812c0004000",
+      "stage_before_sha256": "32015a124f1716e88a5821bbc055f598d60b23cb9f46e0da46d6f2f8564d47fb",
+      "stage_after_sha256": "cacccaf4b4caa3f718d8e579405ce0950058ee5e88791c7692ca298f8021542d"
+    },
+    {
+      "direction": "high-to-low",
+      "padding_types": 4092,
+      "inserted_types": 2,
+      "typedef_map": [
+        [
+          0,
+          0
+        ],
+        [
+          4096,
+          4094
+        ]
+      ],
+      "method": "Visit",
+      "payload_file_offset": 90069,
+      "before": "00030812c000400412c000400812c0004000",
+      "after": "00030812bffc400412c000400012bff84000",
+      "target": "00030812bffc12c000400012bff8",
+      "stage_before_sha256": "38750b506ae8c05686840ecf22176bd8933edfa389514197c250a05a3a61b1be",
+      "stage_after_sha256": "a76a83186d008fd0a04808fb29eb0f9667f46d0a9ab34bf89e09d3615f424311"
+    },
+    {
+      "direction": "low-to-high",
+      "padding_types": 28,
+      "inserted_types": 4065,
+      "typedef_map": [
+        [
+          0,
+          0
+        ],
+        [
+          30,
+          4095
+        ]
+      ],
+      "method": "Visit",
+      "payload_file_offset": 1650,
+      "before": "000308127c1280801278",
+      "after": "000308127c1280801278",
+      "target": "00030812c000400012c000400412bffc",
+      "stage_before_sha256": "2b99d86ab144439e9e65af16d948a33cc50d40e43ba7b7664558d985eff0b6d0",
+      "stage_after_sha256": "306aa50a0ab751d2444f30c1e2d689a5bfd83d68426828fb7215b1f55738c119"
+    },
+    {
+      "direction": "high-to-low",
+      "padding_types": 28,
+      "inserted_types": 4065,
+      "typedef_map": [
+        [
+          0,
+          0
+        ],
+        [
+          4095,
+          30
+        ]
+      ],
+      "method": "Visit",
+      "payload_file_offset": 110297,
+      "before": "00030812c000400012c000400412bffc",
+      "after": "000308127c00400012808040041278fc",
+      "target": "000308127c1280801278",
+      "stage_before_sha256": "b77cd606018ca10e4c15078f39ea3c2dfe224afde102a6f83f7c1df4810c30c5",
+      "stage_after_sha256": "4c449662a6feb40738244d41c77bc91aef37548e420fe7eed9dd53e3fa0e0241"
+    }
+  ]
+}

@@ -620,3 +620,81 @@ fn shared_signatures_and_locals_replay_windows_metadata_and_complete_apply() {
         );
     }
 }
+
+#[test]
+fn compressed_token_widths_match_windows_stage_and_final_bytes() {
+    #[derive(Deserialize)]
+    struct WidthFixture {
+        dll_sha256: String,
+        files: BTreeMap<String, String>,
+        observations: Vec<WidthObservation>,
+    }
+
+    #[derive(Deserialize)]
+    struct WidthObservation {
+        direction: String,
+        padding_types: usize,
+        inserted_types: usize,
+        typedef_map: Vec<(i64, i64)>,
+        before: String,
+        after: String,
+    }
+
+    let root =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/atoms/CliTokenWidthNative");
+    let fixture: WidthFixture = read_json(&root.join("provenance.json"));
+    assert_eq!(fixture.dll_sha256, DLL_SHA256);
+    let read = |name: &str| verified(&root, name, &fixture.files[name]);
+
+    // Compare every byte in Visit's payload, including bytes left over after
+    // a shorter write and the parameters following the crossing token.
+    for observation in &fixture.observations {
+        let mut map = super::map::CliMapModel::default();
+        map.tables[table::TYPE_DEF as usize].entries = observation
+            .typedef_map
+            .iter()
+            .map(|&(source, target)| crate::lzx::rift::RiftEntry { source, target })
+            .collect();
+        let mut actual = hex_bytes(&observation.before);
+        super::signature::transform_classic_method_signature_blob(&mut actual, &map);
+        assert_eq!(
+            actual,
+            hex_bytes(&observation.after),
+            "{} padding types, {} inserted, {}",
+            observation.padding_types,
+            observation.inserted_types,
+            observation.direction
+        );
+    }
+
+    for (from, to) in [("low", "high"), ("high", "low")] {
+        let case = format!("{from}-to-{to}");
+        let source = read(&format!("{from}.bin"));
+        let target = read(&format!("{to}.bin"));
+        let delta = read(&format!("{case}.pa30"));
+        let parsed = crate::pa30::parse(&delta).unwrap();
+        assert_eq!(
+            parsed.header.hash_alg_id as u32,
+            crate::pa30::signature::HASH_ALG_MD5
+        );
+        let pp = crate::pa30::preprocess::parse_pe_preprocess(&parsed.preprocess).unwrap();
+        let metadata = parse_cli_metadata_from_pe(&source, CliSchemaFlavor::Classic).unwrap();
+        let mut stage = read(&format!("{case}.before"));
+        transform_cli_metadata_with_rva_map(
+            &mut stage,
+            &metadata,
+            &pp.cli_map,
+            &pp.preprocess_rift,
+        );
+        assert_eq!(
+            stage,
+            read(&format!("{case}.after")),
+            "{case}: entire Windows metadata stage"
+        );
+        assert_eq!(
+            crate::pa30::apply(&source, &delta).unwrap(),
+            target,
+            "{case}: final bytes"
+        );
+    }
+}

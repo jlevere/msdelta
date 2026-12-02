@@ -233,6 +233,37 @@ the first-owner rule. Sorting offsets and discarding later owners is the
 decoder's way to reproduce it. [Controlled assemblies](../tests/fixtures/atoms/CliSharedSignaturesNative/) ·
 [Independent table-movement captures](../tests/fixtures/atoms/CliSignatureGrammarNative/)
 
+### When the mapped token needs a different width
+
+A tag-0 type token encodes `RID << 2`. RID 31 encodes as `7c`, and RID 32
+encodes as `80 80`. In two Windows-built assemblies, inserting one type moved
+the class `Edge` across this boundary. The native `TypeDef` map confirmed the
+move in both directions. The signature of `Visit(Edge, Later, Early)` contains
+three consecutive `CLASS` parameters. The other two types move within their
+existing widths, so their bytes reveal where the walk resumes.
+
+| RID move for `Edge` | Source parameters before the Windows metadata stage | Same source bytes after the stage | Parameters in the reconstructed target |
+|---|---|---|---|
+| 31 → 32 | `12 7c · 12 80 80 · 12 78` | `12 7c · 12 80 84 · 12 7c` | `12 80 80 · 12 80 84 · 12 7c` |
+| 32 → 31 | `12 80 80 · 12 80 84 · 12 7c` | `12 7c 80 · 12 80 80 · 12 78` | `12 7c · 12 80 80 · 12 78` |
+
+Each `12` is a `CLASS` element. Dots mark the original parameter boundaries in
+the source columns and the target boundaries in the last column. On widening,
+the source's one-byte field stays `7c`. On narrowing, the first `80` becomes
+`7c` and the second `80` stays in place. A separate 33 → 31 capture gave
+`80 84` → `7c 84`, retaining a different trailing byte. In both directions the
+following parameter changes at its original source offset. The source blob's
+length prefix is unchanged. Windows applied each MD5 patch to produce the
+independently assembled target. [Native observations, stage buffers, and patches](../tests/fixtures/atoms/CliTokenWidthNative/)
+
+The decoder reproduces these observations by saving the input token width,
+encoding the mapped value in its shortest form, and writing that prefix only
+if it fits inside the input field. It resumes at the end of the original field
+even if the write used fewer bytes. The same experiment with larger row counts
+exercised crossings between two and four bytes and between one and four. This
+rule describes the classic embedded type tokens exercised here. [Windows capture recipe](../lab/cli-signatures/grammar/capture-token-width.ps1) ·
+[Regression test](../src/pe/cli/native_signature_tests.rs)
+
 ### Worked example from the x86 management DLL
 
 In `Microsoft.Management.Infrastructure.Native.dll`, source `MethodDef` row
@@ -289,9 +320,9 @@ the byte directly. Improving copy reuse is a plausible encoder rationale.
 Microsoft's reason for the first-local behavior is unknown. Generic method
 arity, nested function-pointer signatures, and modifier-token mapping remain
 only partially characterized. For the other two tag values, the Rust signature
-walker maps tag 2 through `TypeSpec` and preserves tag 3. It also preserves
-the encoded width and leaves a token in place if the mapped value would
-require more bytes. The x86 example establishes an equal-width, tag-0 rewrite.
+walker maps tag 2 through `TypeSpec` and preserves tag 3. The x86 example
+establishes an equal-width, tag-0 rewrite. The controlled width crossings
+above establish what happens when the mapped value grows or shrinks.
 [Signature walker](../src/pe/cli/signature.rs)
 
 ## Encoder map construction
