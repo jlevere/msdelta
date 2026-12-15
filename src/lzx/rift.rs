@@ -224,10 +224,10 @@ impl RiftTable {
         let mut src_acc: i64 = 0;
         let mut dst_acc: i64 = 0;
         for e in &self.entries {
-            let sd = e.source - src_acc;
+            let sd = e.source.wrapping_sub(src_acc);
             src_acc = e.source;
-            let target_delta = (e.target - e.source) - dst_acc;
-            dst_acc = e.target - e.source;
+            let target_delta = e.target.wrapping_sub(e.source).wrapping_sub(dst_acc);
+            dst_acc = e.target.wrapping_sub(e.source);
             src_deltas.push(sd);
             dst_deltas.push(target_delta);
         }
@@ -345,7 +345,7 @@ impl RiftTable {
         let a_first = a[0].source;
         if i64::MIN < a_first {
             let last = a[a.len() - 1];
-            let last_off = last.target - last.source;
+            let last_off = last.target.wrapping_sub(last.source);
             // Seed at the wrap image of i64::MIN under the last-segment offset.
             let mut img = last_off.wrapping_add(i64::MIN);
             let (mut b_off, mut b_break) = b.get_rift(img);
@@ -790,6 +790,27 @@ impl RiftTable {
             let entry = &self.entries[index];
             entry.target.wrapping_sub(entry.source)
         })
+    }
+
+    /// Rift offset with genuine `RiftTable::Map` semantics: a position below the
+    /// first entry uses the LAST entry's offset (the binary search starts at the
+    /// final interval), not identity. The PE source transforms (imports, relative
+    /// jumps/calls, DisasmX64, ...) all go through this lookup natively, and
+    /// out-of-range operands (e.g. a desynchronised decode yielding a negative
+    /// target) depend on it.
+    pub fn map_wrapping(&self, source_pos: i64) -> i64 {
+        let upper = self
+            .entries
+            .partition_point(|entry| entry.source <= source_pos);
+        let index = match upper.checked_sub(1) {
+            Some(index) => index,
+            None => match self.entries.len().checked_sub(1) {
+                Some(last) => last,
+                None => return 0,
+            },
+        };
+        let entry = &self.entries[index];
+        entry.target.wrapping_sub(entry.source)
     }
 }
 

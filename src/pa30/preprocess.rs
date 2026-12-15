@@ -124,46 +124,6 @@ pub(crate) fn build_pe_preprocess(
     writer.finish()
 }
 
-/// Apply PE post-processing after LZX decompression.
-///
-/// The encoder normalizes timestamps in the source before compression.
-/// After decompression, the output has source timestamps that need
-/// replacing with target timestamps at PE-structural offsets.
-///
-/// The preprocess buffer also contains rift tables needed for the full
-/// transform pipeline (not yet wired for inferred relocations).
-pub(crate) fn apply_pe_timestamp_fixup(
-    reference: &[u8],
-    pp: &PePreprocess,
-    output: &mut [u8],
-) -> Result<()> {
-    let source_timestamp = pe_timestamp(reference);
-    if source_timestamp == 0 || source_timestamp == pp.target_info.time_date_stamp {
-        return Ok(());
-    }
-
-    let new_bytes = pp.target_info.time_date_stamp.to_le_bytes();
-
-    for off in pe_timestamp_offsets(output) {
-        if off + 4 <= output.len() {
-            let val = u32::from_le_bytes(output[off..off + 4].try_into().unwrap());
-            if val == source_timestamp {
-                output[off..off + 4].copy_from_slice(&new_bytes);
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn pe_timestamp(data: &[u8]) -> u32 {
-    crate::pe::transform::pe_timestamp(data)
-}
-
-fn pe_timestamp_offsets(data: &[u8]) -> Vec<usize> {
-    crate::pe::transform::pe_timestamp_offsets(data)
-}
-
 #[cfg(test)]
 mod tests {
     use crate::bitstream::BitWriter;
@@ -511,5 +471,80 @@ mod genuine_pe_tests {
             "advapi32_old.dll",
             "advapi32_new.dll",
         );
+    }
+}
+
+#[cfg(test)]
+mod lab_dump {
+    /// Lab: parses the preprocess segment of the delta in MSDELTA_LAB_DELTA step by step and prints
+    /// what each part holds and how many bits remain (lean11 #13 KB5137006 fixtures).
+    #[test]
+    #[ignore]
+    fn dump_preprocess() {
+        let Ok(p) = std::env::var("MSDELTA_LAB_DELTA") else {
+            return;
+        };
+        let d = std::fs::read(p).unwrap();
+        let parsed = crate::pa30::header::parse(&d).unwrap();
+        let pp = &parsed.preprocess;
+        let mut r = crate::bitstream::BitReader::new(pp).unwrap();
+        eprintln!("preprocess {} bytes, {} bits", pp.len(), r.remaining());
+        let ib = r.read_bits(64).unwrap();
+        let f1 = r.read_bits(32).unwrap();
+        let ts = r.read_bits(32).unwrap();
+        eprintln!(
+            "image base {ib:#x} field1 {f1:#x} ts {ts:#x}; remaining {}",
+            r.remaining()
+        );
+        let pe_rift = crate::lzx::rift::RiftTable::from_reader(&mut r).unwrap();
+        eprintln!(
+            "pe rift {} entries; remaining {}",
+            pe_rift.entries.len(),
+            r.remaining()
+        );
+        let md = crate::pe::cli::metadata::read_cli_metadata_bitstream(
+            &mut r,
+            crate::pe::cli::schema::CliSchemaFlavor::Classic,
+        )
+        .unwrap();
+        eprintln!(
+            "target metadata present {} off {:#x} size {:#x} rva {:#x} streams {} mask {:#x} heap widths {:?}; remaining {}",
+            md.present, md.metadata_file_offset, md.metadata_size, md.metadata_rva, md.stream_count, md.valid_table_mask, md.heap_widths, r.remaining()
+        );
+        for t in 0..64 {
+            if md.row_counts[t] != 0 {
+                eprintln!(
+                    "   table {t:#04x}: {} rows x {} @ {:?}",
+                    md.row_counts[t], md.row_sizes[t], md.table_file_offsets[t]
+                );
+            }
+        }
+        let rift2 = crate::lzx::rift::RiftTable::from_reader(&mut r).unwrap();
+        eprintln!(
+            "preprocess rift {:?}; remaining {}",
+            rift2.entries,
+            r.remaining()
+        );
+        if r.remaining() > 0 {
+            let m = crate::pe::cli::map::read_cli_map_bitstream(&mut r);
+            match m {
+                Ok(m) => {
+                    eprintln!(
+                        "cli map: strings {} us {} blob {} guid {}; remaining {}",
+                        m.strings.entries.len(),
+                        m.user_strings.entries.len(),
+                        m.blob.entries.len(),
+                        m.guid.entries.len(),
+                        r.remaining()
+                    );
+                    for (t, x) in m.tables.iter().enumerate() {
+                        if !x.entries.is_empty() {
+                            eprintln!("   table map {t:#04x}: {:?}", x.entries);
+                        }
+                    }
+                }
+                Err(e) => eprintln!("cli map error {e:?}"),
+            }
+        }
     }
 }

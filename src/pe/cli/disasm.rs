@@ -43,20 +43,17 @@ fn transform_method_tokens(
     // of its name; constructors within the visited range use the full token map.
     // Keep this compatibility boundary local to this transform, not enumeration.
     let method_limit = metadata.row_counts[table::METHOD_DEF as usize];
-    // CLI4 has no equivalent native stage capture in this change. Preserve its
-    // existing wrapper policy rather than exporting classic-format evidence to
-    // it: inclusive enumeration and the prior constructor token restriction.
-    let cli4_constructor_map = if matches!(walk, MethodWalk::Cli4Compatibility) {
-        let mut map = CliMapModel::default();
-        map.tables[table::METHOD_DEF as usize] = cli_map.tables[table::METHOD_DEF as usize].clone();
-        Some(map)
-    } else {
-        None
-    };
+    // CLI4 enumerates methods inclusively and, like classic, maps every token
+    // class in constructors too (26H2 LCU oracle, byte-exact).
     let mut rewrites = 0usize;
 
     for body in bodies {
-        if matches!(walk, MethodWalk::ClassicNative) && body.rid >= method_limit {
+        // Both flavors skip the final MethodDef (rid == row count); for CLI4 the
+        // 26H2 LCU oracle shows the same boundary as the classic native stage.
+        // Both flavors skip the final MethodDef (rid == row count); for CLI4 the
+        // 26H2 LCU oracle shows the same boundary as the classic native stage.
+        let _ = walk;
+        if body.rid >= method_limit {
             continue;
         }
         let code_start = body.file_offset.saturating_add(body.header_size);
@@ -66,11 +63,7 @@ fn transform_method_tokens(
         if code_end > image.len() {
             continue;
         }
-        let method_map = cli4_constructor_map
-            .as_ref()
-            .filter(|_| is_constructor_body(image, metadata, body.rid))
-            .unwrap_or(cli_map);
-        rewrites += transform_il_tokens(&mut image[code_start..code_end], method_map);
+        rewrites += transform_il_tokens(&mut image[code_start..code_end], cli_map);
     }
 
     rewrites
