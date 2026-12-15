@@ -17,10 +17,8 @@ use crate::{Error, Result};
 ///
 /// The seek_distance advances the source pointer for the next block.
 pub fn bspatch(source: &[u8], target_size: usize, patch_data: &[u8]) -> Result<Vec<u8>> {
-    if target_size > 64 * 1024 * 1024 {
-        return Err(Error::Malformed(
-            "bspatch: target size exceeds 256 MB limit",
-        ));
+    if target_size > crate::pa30::MAX_TARGET_SIZE {
+        return Err(Error::Malformed("bspatch: target size exceeds 1 GiB limit"));
     }
     let mut target = vec![0u8; target_size];
     let mut patch_pos: usize = 0;
@@ -52,12 +50,12 @@ pub fn bspatch(source: &[u8], target_size: usize, patch_data: &[u8]) -> Result<V
             return Err(Error::Truncated);
         }
         for i in 0..add_len {
-            let src_idx = old_pos + i as i64;
-            let src_byte = if src_idx >= 0 && (src_idx as usize) < source.len() {
-                source[src_idx as usize]
-            } else {
-                0
-            };
+            // An unrepresentable source index lies outside the source.
+            let src_byte = old_pos
+                .checked_add(i as i64)
+                .and_then(|idx| usize::try_from(idx).ok())
+                .and_then(|idx| source.get(idx).copied())
+                .unwrap_or(0);
             target[new_pos + i] = patch_data[patch_pos + i].wrapping_add(src_byte);
         }
         patch_pos += add_len;
@@ -75,7 +73,10 @@ pub fn bspatch(source: &[u8], target_size: usize, patch_data: &[u8]) -> Result<V
         patch_pos += insert_len;
         new_pos += insert_len;
 
-        old_pos += seek_dist + add_len as i64;
+        old_pos = old_pos
+            .checked_add(seek_dist)
+            .and_then(|pos| pos.checked_add(add_len as i64))
+            .ok_or(Error::Malformed("bspatch: source cursor overflow"))?;
     }
 
     Ok(target)

@@ -29,7 +29,7 @@ pub(crate) struct TgtRva(pub u32);
 /// wrapper for the in-place field remaps.
 #[inline]
 pub(crate) fn map_rva_i64(rift: &RiftTable, rva: i64) -> i64 {
-    rva + rift.map(rva)
+    rva.wrapping_add(rift.map_wrapping(rva))
 }
 
 /// Map a source-domain RVA to its target-domain RVA. The only sanctioned

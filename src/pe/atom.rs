@@ -60,18 +60,20 @@ pub(crate) trait Transform {
 /// precede architecture-specific instruction passes. AMD64 disassembly reads
 /// source-domain exception records before PdataX64 rewrites them.
 pub(crate) const TRANSFORMS: &[&dyn Transform] = &[
-    &super::transform::MarkNonExe,                // 0x2
-    &super::transform::TransformImports,          // 0x4
-    &super::transform::TransformExports,          // 0x8
-    &super::transform::TransformResources,        // 0x10
-    &super::transform::TransformRelocations,      // 0x20
-    &super::cli::transform::TransformCliDisasm,   // 0x4000
-    &super::cli::transform::TransformCliMetadata, // 0x8000
-    &super::transform::SmashLockPrefixesX86,      // 0x40
-    &super::transform::RelativeJmpsX86,           // 0x80
-    &super::transform::RelativeCallsX86,          // 0x100
-    &super::transform::DisasmX64,                 // 0x200
-    &super::x64::PdataX64,                        // 0x400
+    &super::transform::MarkNonExe,                 // 0x2
+    &super::transform::TransformImports,           // 0x4
+    &super::transform::TransformExports,           // 0x8
+    &super::transform::TransformResources,         // 0x10
+    &super::transform::TransformRelocations,       // 0x20
+    &super::cli::transform::TransformCliDisasm,    // 0x4000
+    &super::cli::transform::TransformCliMetadata,  // 0x8000
+    &super::cli::transform::TransformCli4Disasm,   // 0x200000
+    &super::cli::transform::TransformCli4Metadata, // 0x400000
+    &super::transform::SmashLockPrefixesX86,       // 0x40
+    &super::transform::RelativeJmpsX86,            // 0x80
+    &super::transform::RelativeCallsX86,           // 0x100
+    &super::transform::DisasmX64,                  // 0x200
+    &super::x64::PdataX64,                         // 0x400
 ];
 
 /// Whether a transform applies to this image's architecture. Derived from the
@@ -124,9 +126,22 @@ pub(crate) fn run_registered_with_cli(
         target_base,
         cli,
     };
-    for transform in TRANSFORMS {
+    let stage_dir = std::env::var_os("MSDELTA_STAGE_DIR");
+    for (idx, transform) in TRANSFORMS.iter().enumerate() {
         let meta = transform.meta();
         if flags & meta.flag_mask != 0 && applies_to_machine(meta.layer, pe) {
+            // Debug aid: with MSDELTA_STAGE_DIR set, dump buffer and marker after every transform.
+            let dump = |ctx: &SourceCtx<'_>| {
+                if let Some(dir) = &stage_dir {
+                    let base = std::path::Path::new(dir);
+                    let _ =
+                        std::fs::write(base.join(format!("t{idx:02}-{}.buf", meta.id)), &*ctx.buf);
+                    let _ = std::fs::write(
+                        base.join(format!("t{idx:02}-{}.mark", meta.id)),
+                        &*ctx.marker,
+                    );
+                }
+            };
             #[cfg(test)]
             let stage = if meta.id == "TransformRelocations"
                 && super::inferred_relocations::uses_inferred_relocations(ctx.buf, ctx.pe)
@@ -138,6 +153,7 @@ pub(crate) fn run_registered_with_cli(
             #[cfg(test)]
             crate::pa30::pipeline_tests::record_buffer(stage, "before", ctx.buf, Some(ctx.marker));
             transform.apply(&mut ctx);
+            dump(&ctx);
             #[cfg(test)]
             crate::pa30::pipeline_tests::record_buffer(stage, "after", ctx.buf, Some(ctx.marker));
         }

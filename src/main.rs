@@ -70,6 +70,10 @@ struct ApplyArgs {
     /// Write the reconstructed target here (default: stdout).
     #[arg(short, long)]
     output: Option<PathBuf>,
+
+    /// Write the result even when it fails the delta's target hash (to locate a divergence).
+    #[arg(long)]
+    no_verify: bool,
 }
 
 #[derive(Debug, Args)]
@@ -258,7 +262,12 @@ fn cmd_apply(args: ApplyArgs) -> Result<()> {
     let target = if inner.starts_with(pa19::MAGIC) {
         pa19::apply(&reference, inner).context("applying PA19 patch")?
     } else {
-        pa30::apply(&reference, inner).context("applying PA30 delta")?
+        if args.no_verify {
+            pa30::apply_unverified(&reference, inner)
+        } else {
+            pa30::apply(&reference, inner)
+        }
+        .context("applying PA30 delta")?
     };
 
     // A reconstructed target is frequently text (e.g. a WinSxS manifest), so
@@ -503,6 +512,20 @@ fn cmd_info(args: InfoArgs) -> Result<()> {
     println!("hash alg:     {}", hash_name(header.hash_alg_id));
     if !header.target_hash.is_empty() {
         println!("target hash:  {}", hex(&header.target_hash));
+        if let Some(x) = &header.pa31_extra {
+            println!(
+                "pa31:         header size {:#x}, format version {}, min client {}",
+                x.header_size, x.format_version, x.min_client_version
+            );
+            println!("source hash:  {}", hex(&x.source_hash));
+        }
+        if let Ok(p) = pa30::parse(inner) {
+            println!(
+                "sections:     preprocess {} bytes, patch data {} bytes",
+                p.preprocess.len(),
+                p.patch_data.len()
+            );
+        }
     }
     Ok(())
 }

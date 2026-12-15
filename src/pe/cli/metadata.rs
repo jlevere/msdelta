@@ -163,6 +163,45 @@ impl CliMetadataBitstreamStream {
 }
 
 impl CliMetadataModel {
+    /// Whether genuine `CliMetadata` (classic flavor) accepts this table layout.
+    ///
+    /// The native layout pass (UpdateCompression `0x18004caf0`, schema table at
+    /// `0x1800751f8`) sizes every present table with its own classic schema and
+    /// checks that the rows fit into the `#~` stream (status `0x4120a`) and that
+    /// the row-count array fits (`0x4120b`); a present table without a schema
+    /// entry (`0x2d..`) also fails. On failure it clears the whole object, so the
+    /// metadata counts as empty (`0x18004cf10`) and `FromCliMap` adds no entry.
+    /// The classic schema differs from ECMA-335 in one table only: GenericParam
+    /// (`0x2a`) has a fifth column (pre-standard `Kind`, a TypeDefOrRef coded
+    /// index). Any assembly with generic parameters is therefore two bytes per
+    /// GenericParam row too large in native's view and normally fails, which is
+    /// why .NET Framework 2.0+ libraries get no CLI compression rift (lean11 #13,
+    /// KB5137006 fixtures; Win26100 corpus `cli-generics-signature`).
+    pub(crate) fn native_classic_layout_is_valid(&self) -> bool {
+        let stream_size = u64::from(self.streams.tables.size);
+        let mut pos = 0x18u64 + 4 * u64::from(self.valid_table_mask.count_ones());
+        if pos > stream_size {
+            return false;
+        }
+        for table_id in 0..64u8 {
+            let rows = self.row_counts[table_id as usize];
+            if rows == 0 {
+                continue;
+            }
+            let Some(row_size) =
+                CliSchemaFlavor::Classic.row_size(table_id, &self.row_counts, self.heap_widths)
+            else {
+                return false;
+            };
+            let row_size = row_size as u64;
+            if row_size == 0 || (stream_size - pos) / row_size < u64::from(rows) {
+                return false;
+            }
+            pos += u64::from(rows) * row_size;
+        }
+        true
+    }
+
     pub(crate) fn table_row<'a>(
         &self,
         image: &'a [u8],
@@ -453,6 +492,73 @@ pub(crate) fn parse_cli_metadata_from_pe(
     parse_cli_metadata_from_pe_info(image, &pe, flavor)
 }
 
+/// Source metadata as genuine classic `PreProcessPEForApply` sees it.
+///
+/// The PE CLI info object (UpdateCompression `0x180049210`) parses two classic
+/// `CliMetadata` copies: the IL metadata from the COR20 header and, for NGEN
+/// images (COR20 ManagedNativeHeader larger than 0x8f bytes), the manifest
+/// metadata named by directory 11 of the native header. It hands on the larger
+/// one (`+0x110`). A copy whose layout check fails is cleared to size 0 first, so
+/// an NGEN image whose IL metadata uses generics contributes its small manifest
+/// metadata instead (lean11 #13, KB5137006 `system.core.ni.dll`). When neither
+/// copy is usable the IL model is returned; the rift and CLI stages then treat it
+/// as the empty metadata native would use.
+/// Source metadata as the native producer sees it: a classic source whose
+/// table rows do not fit the classic layout contributes no metadata.
+#[cfg(test)]
+pub(crate) fn source_cli_metadata_from_pe_info(
+    image: &[u8],
+    pe: &PeInfo,
+    flavor: CliSchemaFlavor,
+) -> Result<Option<CliMetadataModel>> {
+    let model = parse_cli_metadata_from_pe_info(image, pe, flavor)?;
+    if flavor == CliSchemaFlavor::Classic && !model.native_classic_layout_is_valid() {
+        return Ok(None);
+    }
+    Ok(Some(model))
+}
+
+pub(crate) fn parse_native_classic_source_metadata(image: &[u8]) -> Result<CliMetadataModel> {
+    let pe = PeInfo::parse_lenient(image)?;
+    let il = parse_cli_metadata_from_pe_info(image, &pe, CliSchemaFlavor::Classic)?;
+    let il_size = if il.native_classic_layout_is_valid() {
+        il.metadata_size
+    } else {
+        0
+    };
+    let manifest =
+        ngen_manifest_metadata(image, &pe).filter(CliMetadataModel::native_classic_layout_is_valid);
+    match manifest {
+        Some(manifest) if il_size < manifest.metadata_size => Ok(manifest),
+        _ => Ok(il),
+    }
+}
+
+fn ngen_manifest_metadata(image: &[u8], pe: &PeInfo) -> Option<CliMetadataModel> {
+    const COR20_MANAGED_NATIVE_HEADER_OFFSET: usize = 0x40;
+    const NATIVE_HEADER_MANIFEST_METADATA_DIRECTORY: usize = 11;
+    let clr = pe.data_directory(DataDirectoryKind::ClrRuntimeHeader)?;
+    let clr_file_offset = pe.rva_to_file_offset(clr.rva)?;
+    let native_rva = read_u32(image, clr_file_offset + COR20_MANAGED_NATIVE_HEADER_OFFSET).ok()?;
+    let native_size = read_u32(
+        image,
+        clr_file_offset + COR20_MANAGED_NATIVE_HEADER_OFFSET + 4,
+    )
+    .ok()?;
+    if native_size <= 0x8f {
+        return None;
+    }
+    let native_file_offset = pe.rva_to_file_offset(native_rva)?;
+    let directory = native_file_offset + 8 * NATIVE_HEADER_MANIFEST_METADATA_DIRECTORY;
+    let rva = read_u32(image, directory).ok()?;
+    let size = read_u32(image, directory + 4).ok()?;
+    if rva == 0 || size == 0 {
+        return None;
+    }
+    let file_offset = pe.rva_to_file_offset(rva)?;
+    parse_cli_metadata_root(image, CliSchemaFlavor::Classic, rva, file_offset, size).ok()
+}
+
 pub(crate) fn parse_cli4_metadata_from_pe(image: &[u8]) -> Result<CliMetadataModel> {
     parse_cli_metadata_from_pe(image, CliSchemaFlavor::Cli4)
 }
@@ -462,16 +568,6 @@ pub(crate) fn parse_cli_metadata_from_pe_info(
     pe: &PeInfo,
     flavor: CliSchemaFlavor,
 ) -> Result<CliMetadataModel> {
-    source_cli_metadata_from_pe_info(image, pe, flavor)?.ok_or(Error::Truncated)
-}
-
-/// A source whose table rows do not fit the selected layout contributes no
-/// metadata transforms or copy rifts. Other parse errors remain errors.
-pub(crate) fn source_cli_metadata_from_pe_info(
-    image: &[u8],
-    pe: &PeInfo,
-    flavor: CliSchemaFlavor,
-) -> Result<Option<CliMetadataModel>> {
     let clr = pe
         .data_directory(DataDirectoryKind::ClrRuntimeHeader)
         .ok_or(Error::Malformed("PE: missing CLR data directory"))?;
@@ -514,7 +610,7 @@ fn parse_cli_metadata_root(
     metadata_rva: u32,
     metadata_file_offset: usize,
     metadata_size: u32,
-) -> Result<Option<CliMetadataModel>> {
+) -> Result<CliMetadataModel> {
     checked_slice(image, metadata_file_offset, metadata_size as usize)?;
     let root = &image[metadata_file_offset..metadata_file_offset + metadata_size as usize];
     if root.get(..4) != Some(METADATA_SIGNATURE) {
@@ -556,11 +652,9 @@ fn parse_cli_metadata_root(
     let tables_size = tables.size as usize;
     checked_slice(root, tables_rel, tables_size)?;
     let table_stream = &root[tables_rel..tables_rel + tables_size];
-    let Some(parsed_tables) = parse_tables_stream(table_stream, tables.file_offset, flavor)? else {
-        return Ok(None);
-    };
+    let parsed_tables = parse_tables_stream(table_stream, tables.file_offset, flavor)?;
 
-    Ok(Some(CliMetadataModel {
+    Ok(CliMetadataModel {
         flavor,
         metadata_rva,
         metadata_file_offset,
@@ -579,7 +673,7 @@ fn parse_cli_metadata_root(
         row_counts: parsed_tables.row_counts,
         row_sizes: parsed_tables.row_sizes,
         table_file_offsets: parsed_tables.table_file_offsets,
-    }))
+    })
 }
 
 #[derive(Default)]
@@ -657,11 +751,50 @@ struct ParsedTablesStream {
     table_file_offsets: [Option<usize>; 64],
 }
 
+type TableLayout = ([u32; 64], [Option<usize>; 64]);
+
+/// Row sizes and file offsets of the present tables under `flavor`'s schema,
+/// or `None` when the rows do not fit into the `#~` stream.
+fn table_layout(
+    tables: &[u8],
+    tables_file_offset: usize,
+    mut cursor: usize,
+    row_counts: &[u32; 64],
+    heap_widths: HeapIndexWidths,
+    flavor: CliSchemaFlavor,
+) -> Result<Option<TableLayout>> {
+    let mut row_sizes = [0u32; 64];
+    let mut table_file_offsets = [None; 64];
+    for table_id in 0..64u8 {
+        let row_count = row_counts[table_id as usize];
+        if row_count == 0 {
+            continue;
+        }
+        let row_size = flavor
+            .row_size(table_id, row_counts, heap_widths)
+            .ok_or(Error::Malformed("CLI metadata: unknown table schema"))?;
+        row_sizes[table_id as usize] = row_size as u32;
+        table_file_offsets[table_id as usize] = Some(
+            tables_file_offset
+                .checked_add(cursor)
+                .ok_or(Error::Malformed("CLI metadata: table file offset overflow"))?,
+        );
+        let table_bytes = row_size
+            .checked_mul(row_count as usize)
+            .ok_or(Error::Malformed("CLI metadata: table byte size overflow"))?;
+        if table_bytes > tables.len().saturating_sub(cursor) {
+            return Ok(None);
+        }
+        cursor += table_bytes;
+    }
+    Ok(Some((row_sizes, table_file_offsets)))
+}
+
 fn parse_tables_stream(
     tables: &[u8],
     tables_file_offset: usize,
     flavor: CliSchemaFlavor,
-) -> Result<Option<ParsedTablesStream>> {
+) -> Result<ParsedTablesStream> {
     checked_slice(tables, 0, 24)?;
     let heap_sizes = tables[6];
     let heap_widths = HeapIndexWidths {
@@ -684,39 +817,41 @@ fn parse_tables_stream(
         }
     }
 
-    let mut row_sizes = [0u32; 64];
-    let mut table_file_offsets = [None; 64];
-    for table_id in 0..64u8 {
-        let row_count = row_counts[table_id as usize];
-        if row_count == 0 {
-            continue;
-        }
-        let row_size = flavor
-            .row_size(table_id, &row_counts, heap_widths)
-            .ok_or(Error::Malformed("CLI metadata: unknown table schema"))?;
-        row_sizes[table_id as usize] = row_size as u32;
-        table_file_offsets[table_id as usize] = Some(
-            tables_file_offset
-                .checked_add(cursor)
-                .ok_or(Error::Malformed("CLI metadata: table file offset overflow"))?,
-        );
-        let table_bytes = row_size
-            .checked_mul(row_count as usize)
-            .ok_or(Error::Malformed("CLI metadata: table byte size overflow"))?;
-        if table_bytes > tables.len() - cursor {
-            return Ok(None);
-        }
-        cursor += table_bytes;
-    }
+    // Classic rows are sized with the classic schema (GenericParam carries the
+    // pre-standard Kind column). Real assemblies are laid out with ECMA rows, so
+    // a classic layout that overflows `#~` falls back to ECMA sizes: the model
+    // stays readable, and `native_classic_layout_is_valid` reports that native
+    // CliMetadata rejects it (empty metadata).
+    let layout = table_layout(
+        tables,
+        tables_file_offset,
+        cursor,
+        &row_counts,
+        heap_widths,
+        flavor,
+    )?;
+    let (row_sizes, table_file_offsets) = match layout {
+        Some(layout) => layout,
+        None if flavor == CliSchemaFlavor::Classic => table_layout(
+            tables,
+            tables_file_offset,
+            cursor,
+            &row_counts,
+            heap_widths,
+            CliSchemaFlavor::Cli4,
+        )?
+        .ok_or(Error::Truncated)?,
+        None => return Err(Error::Truncated),
+    };
 
-    Ok(Some(ParsedTablesStream {
+    Ok(ParsedTablesStream {
         heap_widths,
         valid_table_mask,
         sorted_table_mask,
         row_counts,
         row_sizes,
         table_file_offsets,
-    }))
+    })
 }
 
 fn build_cli_metadata_bitstream_record(
@@ -791,6 +926,14 @@ fn build_cli_metadata_bitstream_record(
         cursor = cursor
             .checked_add(table_bytes)
             .ok_or(Error::Malformed("CLI metadata: table byte size overflow"))?;
+        if cursor > table_stream_size
+            && record.flavor == CliSchemaFlavor::Classic
+            && record.row_counts[0x2a] != 0
+        {
+            // with the wider GenericParam rows the layout no longer fits `#~`: native classic
+            // CliMetadata clears itself then (as for the source, 0x4120a), the rift gets no entry
+            return Ok(CliMetadataBitstreamRecord::empty(CliSchemaFlavor::Classic));
+        }
         if cursor > table_stream_size {
             return Err(Error::Malformed("CLI metadata: table stream is too small"));
         }
@@ -1031,25 +1174,6 @@ mod tests {
     }
 
     #[test]
-    fn generic_param_rows_must_fit_the_selected_layout() {
-        let mut tables = vec![0u8; 28 + 2 * 8];
-        tables[8..16].copy_from_slice(&(1u64 << 0x2a).to_le_bytes());
-        tables[24..28].copy_from_slice(&2u32.to_le_bytes());
-        let modern = parse_tables_stream(&tables, 0, CliSchemaFlavor::Cli4)
-            .unwrap()
-            .unwrap();
-        assert_eq!(modern.row_sizes[0x2a], 8);
-        assert!(parse_tables_stream(&tables, 0, CliSchemaFlavor::Classic)
-            .unwrap()
-            .is_none());
-        tables.resize(28 + 2 * 10, 0);
-        let classic = parse_tables_stream(&tables, 0, CliSchemaFlavor::Classic)
-            .unwrap()
-            .unwrap();
-        assert_eq!(classic.row_sizes[0x2a], 10);
-    }
-
-    #[test]
     fn reads_typed_table_rows_and_heap_values() {
         let image = synthetic_managed_pe(false, StreamMutation::None);
         let model = parse_cli_metadata_from_pe(&image, CliSchemaFlavor::Classic).unwrap();
@@ -1136,7 +1260,7 @@ mod tests {
         };
         let image = std::fs::read(&path)
             .unwrap_or_else(|error| panic!("read optional sample {}: {error}", path.display()));
-        let model = parse_cli4_metadata_from_pe(&image)
+        let model = parse_cli_metadata_from_pe(&image, CliSchemaFlavor::Classic)
             .unwrap_or_else(|error| panic!("parse optional sample {}: {error}", path.display()));
 
         assert!(model.metadata_rva > 0);
