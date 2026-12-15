@@ -13,6 +13,7 @@ mod encode;
 mod format;
 pub mod ops;
 pub mod rift;
+pub(crate) use decode::{push_hint, record_copy_hints};
 
 use self::rift::RiftTable;
 use crate::Result;

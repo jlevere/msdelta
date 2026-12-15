@@ -18,6 +18,7 @@ mod native_reverse_header_tests;
 pub(crate) mod pipeline_tests;
 pub(crate) mod preprocess;
 pub(crate) mod reverse;
+pub mod reverse_create;
 pub(crate) mod signature;
 
 pub use encode::{

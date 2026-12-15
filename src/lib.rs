@@ -71,14 +71,17 @@ pub mod dcm;
 pub(crate) mod huffman;
 #[allow(dead_code)]
 pub(crate) mod lzx;
+pub(crate) mod msvc_sort;
 pub mod pa19;
 pub mod pa30;
 #[allow(dead_code)]
 pub(crate) mod pe;
+pub(crate) mod statichuffman;
 #[cfg(feature = "winsxs")]
 pub mod winsxs;
 #[allow(dead_code)]
 pub(crate) mod xpress;
+pub mod xpress_compress;
 
 /// Decoder entry points exposed only under the `fuzzing` feature so the fuzz
 /// harnesses can target the bit-level codecs directly (these are internal

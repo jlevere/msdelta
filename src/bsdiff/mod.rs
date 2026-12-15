@@ -49,6 +49,11 @@ pub fn bspatch(source: &[u8], target_size: usize, patch_data: &[u8]) -> Result<V
         if patch_pos + add_len > patch_data.len() {
             return Err(Error::Truncated);
         }
+        // genuine bspatch (0x1800261e8) reports (old cursor, new cursor, add length) to the
+        // reverse-data callback (bsdiff_reverse_hint) before adding the diff bytes
+        if add_len > 0 {
+            crate::lzx::push_hint(old_pos, new_pos as i64, add_len as i64);
+        }
         for i in 0..add_len {
             // An unrepresentable source index lies outside the source.
             let src_byte = old_pos
