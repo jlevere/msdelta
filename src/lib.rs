@@ -67,6 +67,7 @@ pub(crate) mod bitstream;
 #[allow(dead_code)]
 pub(crate) mod bsdiff;
 pub mod dcm;
+pub mod dcm_encode;
 #[allow(dead_code)]
 pub(crate) mod huffman;
 #[allow(dead_code)]
