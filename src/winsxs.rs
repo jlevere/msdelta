@@ -160,6 +160,13 @@ pub fn decompress(base: &[u8], manifest: &[u8]) -> Result<Vec<u8>> {
     crate::pa30::apply(base, pa30)
 }
 
+/// Compress a manifest XML against the `base` from [`extract_base`], byte-identical
+/// to Windows' `DeltaCompressBuffer` (see [`crate::dcm_encode::compress_manifest`]).
+/// The result is `DCM\x01`-wrapped and round-trips through [`decompress`].
+pub fn compress(base: &[u8], xml: &[u8]) -> Result<Vec<u8>> {
+    crate::dcm_encode::compress_manifest(base, xml)
+}
+
 /// Cheap heuristic: does a decoded buffer look like a WinSxS manifest? Use
 /// after decoding to catch a base/build mismatch, since manifest deltas carry
 /// no integrity hash to validate against.
