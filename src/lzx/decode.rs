@@ -134,6 +134,41 @@ pub(super) fn read_compression_lengths(
     Ok(result)
 }
 
+thread_local! {
+    /// Copy hints of `ApplyDeltaGetReverseB` (`source_range_copy_hint`: window offset of the source,
+    /// target offset, length), recorded while `Some` (see `record_copy_hints`).
+    static COPY_HINTS: std::cell::RefCell<Option<Vec<(i64, i64, i64)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` while recording the copy hints of every LZX decode on this thread, like genuine
+/// `Decompressor::Run` does when it carries ReverseData: a normal match records the part of its source
+/// inside the reference (split at the reference end), a source copy records every piece.
+pub(crate) fn record_copy_hints<T>(f: impl FnOnce() -> T) -> (T, Vec<(i64, i64, i64)>) {
+    COPY_HINTS.with(|h| *h.borrow_mut() = Some(Vec::new()));
+    let out = f();
+    let hints = COPY_HINTS
+        .with(|h| h.borrow_mut().take())
+        .unwrap_or_default();
+    (out, hints)
+}
+
+fn hint(src: u64, dst: u64, ref_len: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    push_hint(src as i64, dst as i64 - ref_len as i64, len as i64);
+}
+
+/// Records one copy hint `(source offset, target offset, length)` if recording is on.
+pub(crate) fn push_hint(src: i64, dst: i64, len: i64) {
+    COPY_HINTS.with(|h| {
+        if let Some(v) = h.borrow_mut().as_mut() {
+            v.push((src, dst, len));
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 /// Core decompression implementation shared by `decompress` and `decompress_partial`.
 ///
 /// When `copy_src` is `Some`, it is filled in lockstep with `output`: one
@@ -150,6 +185,7 @@ pub(super) fn read_compression_lengths(
 /// records each byte's reference provenance. The caller advances its position by
 /// `len`. Shared by the fixed-distance path and the SOURCE_COPY rift-segment walk.
 fn copy_one(
+    source_copy: bool,
     output: &mut Vec<u8>,
     mut copy_src: Option<&mut Vec<i64>>,
     reference: &[u8],
@@ -167,10 +203,14 @@ fn copy_one(
             return Err(Error::Malformed("source copy out of reference bounds"));
         }
         output.extend_from_slice(&reference[s..e]);
+        hint(src_start, dst_pos, ref_len, len);
         if let Some(p) = copy_src.as_deref_mut() {
             p.extend((s..e).map(|x| x as i64));
         }
     } else if src_start >= ref_len {
+        if source_copy {
+            hint(src_start, dst_pos, ref_len, len);
+        }
         // Entirely from the output (LZ back-reference; may overlap).
         let out_start = (src_start - ref_len) as usize;
         if out_start >= output.len() {
@@ -195,6 +235,15 @@ fn copy_one(
         // Spans the reference/output boundary -- split.
         let ref_bytes = (ref_len - src_start) as usize;
         let out_bytes = len as usize - ref_bytes;
+        hint(src_start, dst_pos, ref_len, ref_bytes as u64);
+        if source_copy {
+            hint(
+                ref_len,
+                dst_pos + ref_bytes as u64,
+                ref_len,
+                out_bytes as u64,
+            );
+        }
         output.extend_from_slice(&reference[src_start as usize..ref_len as usize]);
         if let Some(p) = copy_src.as_deref_mut() {
             p.extend((src_start as usize..ref_len as usize).map(|x| x as i64));
@@ -337,6 +386,7 @@ pub(super) fn decompress_into(
                 let avail = (next_bp as u64).saturating_sub(p).max(1);
                 let chunk = remaining.min(avail);
                 copy_one(
+                    true,
                     &mut *output,
                     copy_src.as_deref_mut(),
                     reference,
@@ -353,6 +403,7 @@ pub(super) fn decompress_into(
         }
 
         copy_one(
+            false,
             &mut *output,
             copy_src.as_deref_mut(),
             reference,

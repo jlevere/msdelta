@@ -211,6 +211,41 @@ impl RiftTable {
         Ok(RiftTable { entries })
     }
 
+    /// `RiftTable::ToBitWriter` (0x180039b54) as UpdateCompression.dll writes it: presence bit, two
+    /// formats built from the slot weights of the deltas (`IncreaseWeights`), the entry count, then per
+    /// entry the delta of `source` and the delta of `target - source`. Entries in the given order.
+    pub(crate) fn to_writer_ms(&self, writer: &mut BitWriter) -> Result<()> {
+        if self.entries.is_empty() {
+            writer.write_bits(0, 1);
+            return Ok(());
+        }
+        writer.write_bits(1, 1);
+        let mut w1 = vec![0u64; INT_FORMAT_SYMBOLS];
+        let mut w2 = vec![0u64; INT_FORMAT_SYMBOLS];
+        let (mut ps, mut pd) = (0i64, 0i64);
+        let mut deltas = Vec::with_capacity(self.entries.len());
+        for e in &self.entries {
+            let d = e.target.wrapping_sub(e.source);
+            let a = e.source.wrapping_sub(ps);
+            let b = d.wrapping_sub(pd);
+            w1[IntFormat::slot_of(a)] += 1;
+            w2[IntFormat::slot_of(b)] += 1;
+            deltas.push((a, b));
+            ps = e.source;
+            pd = d;
+        }
+        let f1 = IntFormat::from_ms_weights(&w1)?;
+        let f2 = IntFormat::from_ms_weights(&w2)?;
+        f1.to_writer_ms(writer);
+        f2.to_writer_ms(writer);
+        writer.write_i64(self.entries.len() as i64);
+        for (a, b) in deltas {
+            f1.write_number(writer, a);
+            f2.write_number(writer, b);
+        }
+        Ok(())
+    }
+
     /// Serialize a rift table to the bitstream.
     pub fn to_writer(&self, writer: &mut BitWriter) {
         if self.entries.is_empty() {
@@ -224,10 +259,10 @@ impl RiftTable {
         let mut src_acc: i64 = 0;
         let mut dst_acc: i64 = 0;
         for e in &self.entries {
-            let sd = e.source - src_acc;
+            let sd = e.source.wrapping_sub(src_acc);
             src_acc = e.source;
-            let target_delta = (e.target - e.source) - dst_acc;
-            dst_acc = e.target - e.source;
+            let target_delta = e.target.wrapping_sub(e.source).wrapping_sub(dst_acc);
+            dst_acc = e.target.wrapping_sub(e.source);
             src_deltas.push(sd);
             dst_deltas.push(target_delta);
         }
@@ -345,7 +380,7 @@ impl RiftTable {
         let a_first = a[0].source;
         if i64::MIN < a_first {
             let last = a[a.len() - 1];
-            let last_off = last.target - last.source;
+            let last_off = last.target.wrapping_sub(last.source);
             // Seed at the wrap image of i64::MIN under the last-segment offset.
             let mut img = last_off.wrapping_add(i64::MIN);
             let (mut b_off, mut b_break) = b.get_rift(img);
@@ -791,6 +826,27 @@ impl RiftTable {
             entry.target.wrapping_sub(entry.source)
         })
     }
+
+    /// Rift offset with genuine `RiftTable::Map` semantics: a position below the
+    /// first entry uses the LAST entry's offset (the binary search starts at the
+    /// final interval), not identity. The PE source transforms (imports, relative
+    /// jumps/calls, DisasmX64, ...) all go through this lookup natively, and
+    /// out-of-range operands (e.g. a desynchronised decode yielding a negative
+    /// target) depend on it.
+    pub fn map_wrapping(&self, source_pos: i64) -> i64 {
+        let upper = self
+            .entries
+            .partition_point(|entry| entry.source <= source_pos);
+        let index = match upper.checked_sub(1) {
+            Some(index) => index,
+            None => match self.entries.len().checked_sub(1) {
+                Some(last) => last,
+                None => return 0,
+            },
+        };
+        let entry = &self.entries[index];
+        entry.target.wrapping_sub(entry.source)
+    }
 }
 
 /// Accelerated rift offset lookup for the LZX decompressor.
@@ -1020,6 +1076,84 @@ impl IntFormat {
             sym_idx
         };
         (symbol, extra_val, extra_bits)
+    }
+
+    /// Symbol (slot) of a value, `IntFormat::GetSlot`.
+    pub(crate) fn slot_of(value: i64) -> usize {
+        Self::value_to_symbol(value).0 as usize
+    }
+
+    /// The format UpdateCompression.dll builds from slot weights: package-merge code lengths
+    /// (`statichuffman::PackageMergeCalculator::Calculate`, max length 16) over all 252 slots.
+    pub(crate) fn from_ms_weights(weights: &[u64]) -> Result<Self> {
+        let lengths = crate::statichuffman::package_merge_lengths(
+            weights,
+            16,
+            crate::statichuffman::TIE_RULE,
+        );
+        let table = HuffmanTable::from_lengths(&lengths)?;
+        Ok(IntFormat {
+            table,
+            num_pos: INT_FORMAT_HALF,
+            num_neg: INT_FORMAT_HALF,
+        })
+    }
+
+    /// `IntFormat::ToBitWriter` (0x180048ef8): trailing runs of equal lengths on the positive and
+    /// the negative half are folded into the "default" count and length.
+    pub(crate) fn to_writer_ms(&self, writer: &mut BitWriter) {
+        let len = &self.table.lengths;
+        let b1 = len[0x7d] as u32;
+        let mut r10 = 1u32;
+        while r10 < 0x7e && len[(0x7d - r10) as usize] as u32 == b1 {
+            r10 += 1;
+        }
+        let mut r11 = 0u32;
+        while r10 < 0x7e && r11 + r10 < 0x7e && len[(0x7d - r11 - r10) as usize] as u32 == b1 + 1 {
+            r11 += 1;
+        }
+        let b2 = len[0xfb] as u32;
+        let mut r5 = 1u32;
+        while r5 < 0x7e && len[(0xfb - r5) as usize] as u32 == b2 {
+            r5 += 1;
+        }
+        let mut r4 = 0u32;
+        while r5 < 0x7e && r4 + r5 < 0x7e && len[(0xfb - r4 - r5) as usize] as u32 == b2 + 1 {
+            r4 += 1;
+        }
+        let (num_pos, num_neg, num_default, default_len);
+        if b2 == b1 {
+            num_neg = 0x7e - r5;
+            num_pos = 0x7e - r11 - r10;
+            default_len = if r11 != 0 { b1 + 1 } else { b1 };
+            num_default = if r11 != 0 { r11 } else { r5 + r10 };
+        } else {
+            num_neg = 0x7e - r4 - r5;
+            if b2 + 1 == b1 {
+                num_pos = 0x7e - r10;
+                num_default = r4 + r10;
+                default_len = b2 + 1;
+            } else {
+                num_pos = 0x7e;
+                if r4 == 0 {
+                    num_default = r5;
+                    default_len = b2;
+                } else {
+                    num_default = r4;
+                    default_len = b2 + 1;
+                }
+            }
+        }
+        writer.write_bits(num_pos as u64, 8);
+        writer.write_bits(num_neg as u64, 8);
+        writer.write_bits(num_default as u64, 8);
+        for &l in &len[..num_pos as usize] {
+            writer.write_bits((l as u64).wrapping_sub(1) & 0xf, 4);
+        }
+        for &l in &len[0x7e..0x7e + num_neg as usize] {
+            writer.write_bits((l as u64).wrapping_sub(1) & 0xf, 4);
+        }
+        writer.write_bits((default_len as u64).wrapping_sub(1) & 0xf, 4);
     }
 
     pub(crate) fn from_values(values: &[i64]) -> Self {

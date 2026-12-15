@@ -44,6 +44,10 @@ pub(crate) mod transform_flags {
     pub(crate) const CLI_DISASM: u64 = 0x4000;
     /// Classic-CLI managed: remap metadata-table + signature-blob coded indexes.
     pub(crate) const CLI_METADATA: u64 = 0x8000;
+    /// CLI4 managed: remap metadata tokens in IL method bodies.
+    pub(crate) const CLI4_DISASM: u64 = 0x20_0000;
+    /// CLI4 managed: remap metadata-table + signature-blob coded indexes.
+    pub(crate) const CLI4_METADATA: u64 = 0x40_0000;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,7 +91,7 @@ fn mark_bytes(marker: &mut [u8], fo: usize, len: usize) {
 fn map_rva_field(buf: &mut [u8], marker: &mut [u8], fo: usize, rift: &RiftTable) {
     let v = crate::pe::structs::read_u32(buf, fo) as i64;
     if v != 0 {
-        crate::pe::structs::write_u32(buf, fo, (v + rift.map(v)) as u32);
+        crate::pe::structs::write_u32(buf, fo, (v + rift.map_wrapping(v)) as u32);
     }
     mark_bytes(marker, fo, 4);
 }
@@ -194,7 +198,15 @@ impl Transform for MarkNonExe {
                 .into_iter()
                 .filter(|body| body.rid < method_limit)
             {
-                mark_marker_range(ctx.marker, body.file_offset, body.total_size, 3);
+                // Genuine MarkNonExe::RunCli/RunCli4 marks what CliHelper::GetMethodOffset
+                // reports: header + IL code. Exception-handling sections stay
+                // unmarked (x86 jmp/call transforms still scan them).
+                mark_marker_range(
+                    ctx.marker,
+                    body.file_offset,
+                    body.header_size.saturating_add(body.code_size),
+                    3,
+                );
             }
         }
     }
@@ -354,7 +366,7 @@ impl Transform for DisasmX64 {
         }
     }
     fn apply(&self, ctx: &mut SourceCtx<'_>) {
-        transform_disasm_x64(ctx.buf, ctx.pe, ctx.rift);
+        transform_disasm_x64_marked(ctx.buf, ctx.pe, ctx.rift, Some(&*ctx.marker));
     }
 }
 
@@ -522,55 +534,79 @@ fn transform_source_imports(
         // Walk a pointer-sized thunk array. `bound` => a bound IAT holding
         // absolute VAs (mapped like relocations); otherwise each by-name entry is
         // an IMAGE_IMPORT_BY_NAME RVA and by-ordinal entries (high bit) are slots.
-        let walk = |buf: &mut [u8], marker: &mut [u8], arr_rva: u32, bound: bool| {
-            let Some(base) = (arr_rva != 0)
-                .then(|| rva_to_file_off(pe, arr_rva as i64))
-                .flatten()
-            else {
-                return;
-            };
-            let mut k = 0usize;
-            loop {
-                let fo = base + k * ptr;
-                if fo + ptr > buf.len() {
-                    break;
-                }
-                let v = if pe.is_64bit {
-                    structs::read_u64(buf, fo)
-                } else {
-                    structs::read_u32(buf, fo) as u64
+        //
+        // `first_decides`: genuine TransformImports::Run hands its by-ordinal
+        // predicate a pointer to the START of the OriginalFirstThunk array
+        // instead of the current entry, so in the OFT pass the first thunk
+        // decides for the whole array: when it is an ordinal, no by-name entry
+        // of that descriptor is mapped (e.g. OLEAUT32 imports that begin with
+        // ordinals). The FirstThunk pass tests each entry.
+        let walk =
+            |buf: &mut [u8], marker: &mut [u8], arr_rva: u32, bound: bool, first_decides: bool| {
+                let Some(base) = (arr_rva != 0)
+                    .then(|| rva_to_file_off(pe, arr_rva as i64))
+                    .flatten()
+                else {
+                    return;
                 };
-                if v == 0 {
-                    break; // end of thunk array
-                }
-                if bound && tds != 0 {
-                    let r = v as i64 - image_base;
-                    let nv = (target_base as i64)
-                        .wrapping_add(r)
-                        .wrapping_add(rift.map(r)) as u64;
-                    if pe.is_64bit {
-                        structs::write_u64(buf, fo, nv);
+                let first_is_ordinal = base + ptr <= buf.len() && {
+                    let v0 = if pe.is_64bit {
+                        structs::read_u64(buf, base)
                     } else {
-                        structs::write_u32(buf, fo, nv as u32);
+                        structs::read_u32(buf, base) as u64
+                    };
+                    v0 & ordinal_flag != 0
+                };
+                let by_name = |v: u64| {
+                    if first_decides {
+                        !first_is_ordinal
+                    } else {
+                        v & ordinal_flag == 0
                     }
-                } else if v & ordinal_flag == 0 {
-                    // by-name: low 32 bits are the IMAGE_IMPORT_BY_NAME RVA (a
-                    // 32-bit RVA even in an 8-byte PE32+ thunk; high dword zero).
-                    if let Some(name_range) =
-                        import_name_file_range(buf, pe, SrcRva(v as u32), header_extent)
-                    {
-                        marker[name_range].fill(3);
-                        map_rva_field(buf, marker, fo, rift);
+                };
+                let mut k = 0usize;
+                loop {
+                    let fo = base + k * ptr;
+                    if fo + ptr > buf.len() {
+                        break;
                     }
+                    let v = if pe.is_64bit {
+                        structs::read_u64(buf, fo)
+                    } else {
+                        structs::read_u32(buf, fo) as u64
+                    };
+                    if v == 0 {
+                        break; // end of thunk array
+                    }
+                    if bound && tds != 0 {
+                        let r = v as i64 - image_base;
+                        let nv = (target_base as i64)
+                            .wrapping_add(r)
+                            .wrapping_add(rift.map_wrapping(r))
+                            as u64;
+                        if pe.is_64bit {
+                            structs::write_u64(buf, fo, nv);
+                        } else {
+                            structs::write_u32(buf, fo, nv as u32);
+                        }
+                    } else if by_name(v) {
+                        // by-name: low 32 bits are the IMAGE_IMPORT_BY_NAME RVA (a
+                        // 32-bit RVA even in an 8-byte PE32+ thunk; high dword zero).
+                        if let Some(name_range) =
+                            import_name_file_range(buf, pe, SrcRva(v as u32), header_extent)
+                        {
+                            marker[name_range].fill(3);
+                            map_rva_field(buf, marker, fo, rift);
+                        }
+                    }
+                    // Every nonzero slot is structural, including ordinals and
+                    // invalid name references. The zero terminator is not claimed.
+                    marker[fo..fo + ptr].fill(3);
+                    k += 1;
                 }
-                // Every nonzero slot is structural, including ordinals and
-                // invalid name references. The zero terminator is not claimed.
-                marker[fo..fo + ptr].fill(3);
-                k += 1;
-            }
-        };
-        walk(buf, marker, oft, false);
-        walk(buf, marker, ft, tds != 0);
+            };
+        walk(buf, marker, oft, false, true);
+        walk(buf, marker, ft, tds != 0, false);
         // The descriptor's own RVA fields: Name, OriginalFirstThunk, FirstThunk.
         map_rva_field(
             buf,
@@ -850,7 +886,9 @@ fn transform_source_calls_i386(buf: &mut [u8], pe: &PeInfo, rift: &RiftTable, ma
             continue;
         }
         let mut i = sraw;
-        while i + 5 <= send {
+        // Genuine scans `p < start + (len - 5)`: an instruction ending exactly at
+        // the section end is never rewritten.
+        while i + 5 < send {
             if buf[i] != 0xE8 {
                 i += 1;
                 continue;
@@ -899,19 +937,23 @@ fn transform_source_jmps_i386(buf: &mut [u8], pe: &PeInfo, rift: &RiftTable, mar
             continue;
         }
         let mut i = sraw;
-        while i + 5 <= send {
-            // disp-opcode byte index `d` and whether short-collapse is allowed.
-            let (d, mut can_short) = if buf[i] == 0xE9 {
-                (i, true)
-            } else if buf[i] == 0x0F && (buf[i + 1] & 0xF0) == 0x80 {
-                (i + 1, true)
+        // Genuine scans `p < start + (len - 5)`: an instruction ending exactly at
+        // the section end is never rewritten.
+        while i + 5 < send {
+            // `d`: index of the displacement opcode byte (E9, or the 8x of 0F 8x).
+            let d = if buf[i] == 0xE9 {
+                i
+            } else if i + 6 < send && buf[i] == 0x0F && (buf[i + 1] & 0xF0) == 0x80 {
+                i + 1
             } else {
                 i += 1;
                 continue;
             };
-            // For 0F 8x, the preceding 0F byte must be unmarked to back-patch it.
+            // For 0F 8x the 0F byte must be unmarked; genuine RelativeJmpsX86 then
+            // leaves the whole Jcc alone (not merely the short collapse).
             if buf[d] != 0xE9 && d >= 1 && marker[d - 1] & 1 != 0 {
-                can_short = false;
+                i = d + 1;
+                continue;
             }
             // The 5 bytes from the disp-opcode must be marker-free.
             if d + 5 > buf.len() || (0..5).any(|k| marker[d + k] & 1 != 0) {
@@ -937,7 +979,7 @@ fn transform_source_jmps_i386(buf: &mut [u8], pe: &PeInfo, rift: &RiftTable, mar
                 continue;
             }
             let new_disp = (map_rva(rift, target as i64) - map_rva(rift, site_end as i64)) as i32;
-            if can_short && ((new_disp as i64 + 0x80) as u64) < 0x100 {
+            if ((new_disp as i64 + 0x80) as u64) < 0x100 {
                 // collapse to short form
                 if buf[d] == 0xE9 {
                     buf[d] = 0xEB;
@@ -1115,8 +1157,8 @@ const MODRM_0F: [u8; 256] = [
 ];
 
 /// Immediate-size kind per 1-byte opcode (`iVar17` table at base 0x200).
-/// 0 = none, 1 = imm8, 2 = fixed imm16, 3 = moffs-addr,
-/// 4 = imm16/32/64 (MOV imm, REX.W => imm64), 5 = operand-size-sensitive imm16/32,
+/// 0 = none, 1 = imm8, 2 = imm16 (RET/RETF), 3 = imm16+imm8 (ENTER),
+/// 4 = imm16/32/64 (MOV imm, REX.W => imm64), 5 = imm32 (imm16 with 0x66 and no REX.W),
 /// 6/7 = group F6/F7 (imm present only for /0 /1 = TEST).
 const IMM_1B: [u8; 256] = [
     0, 0, 0, 0, 1, 5, 0, 0, 0, 0, 0, 0, 1, 5, 0, 0, 0, 0, 0, 0, 1, 5, 0, 0, 0, 0, 0, 0, 1, 5, 0, 0,
@@ -1329,23 +1371,26 @@ fn disasm_amd64(code: &[u8]) -> DisasmInsn {
             pos += 1;
         }
         2 => {
-            // RET near/far with stack adjustment always consumes a 16-bit count.
+            // Always imm16 (RET/RETF imm16), independent of 0x66.
             if avail - pos < 2 {
                 stop!(pos);
             }
             pos += 2;
         }
         5 => {
-            // imm16 with 0x66, else imm32.
-            let n = if opsize16 { 2 } else { 4 };
+            // imm32, or imm16 with 0x66 unless REX.W.
+            let n = if opsize16 && !rex_w { 2 } else { 4 };
             if avail - pos < n {
                 stop!(pos);
             }
             pos += n;
         }
         3 => {
-            // moffs address-immediate (A0..A3): handled as the operand above;
-            // genuine code emits no additional immediate here.
+            // ENTER imm16, imm8: three immediate bytes.
+            if avail - pos < 3 {
+                stop!(pos);
+            }
+            pos += 3;
         }
         4 => {
             // MOV imm: imm64 with REX.W, imm16 with 0x66, else imm32.
@@ -1368,9 +1413,9 @@ fn disasm_amd64(code: &[u8]) -> DisasmInsn {
             }
             pos += 1;
         }
-        // F7 group: imm16/32 only for TEST (/0 /1).
+        // F7 group: imm16/32 only for TEST (/0 /1); REX.W keeps imm32.
         7 if group_has_imm => {
-            let n = if opsize16 { 2 } else { 4 };
+            let n = if opsize16 && !rex_w { 2 } else { 4 };
             if avail - pos < n {
                 stop!(pos);
             }
@@ -1396,6 +1441,29 @@ fn disasm_amd64(code: &[u8]) -> DisasmInsn {
 /// empty (no relayout) or there is no `.pdata`. Returns the count of fields
 /// rewritten.
 pub(crate) fn transform_disasm_x64(output: &mut [u8], pe: &PeInfo, rift: &RiftTable) -> u32 {
+    transform_disasm_x64_marked(output, pe, rift, None)
+}
+
+/// [`transform_disasm_x64`] honouring the ownership marker like genuine
+/// `TransformDisasmX64::Run`: a byte whose marker has bit 0 or 1 set is skipped
+/// (advance one byte, no decode), and a decoded instruction is cut at the first
+/// following byte whose marker has bit 1 set (advance to it, no remap).
+pub(crate) fn transform_disasm_x64_marked(
+    output: &mut [u8],
+    pe: &PeInfo,
+    rift: &RiftTable,
+    marker: Option<&[u8]>,
+) -> u32 {
+    let mark = |o: usize| marker.and_then(|m| m.get(o)).copied().unwrap_or(0);
+    // Debug aid: DISASM_TRACE=<lo>-<hi> (RVAs, hex) prints functions and instructions in range.
+    let trace: Option<(i64, i64)> = std::env::var("DISASM_TRACE").ok().and_then(|v| {
+        let (a, b) = v.split_once('-')?;
+        Some((
+            i64::from_str_radix(a.trim_start_matches("0x"), 16).ok()?,
+            i64::from_str_radix(b.trim_start_matches("0x"), 16).ok()?,
+        ))
+    });
+    let traced = |r: i64| trace.is_some_and(|(a, b)| r >= a && r <= b);
     if rift.entries.is_empty() {
         return 0;
     }
@@ -1426,18 +1494,40 @@ pub(crate) fn transform_disasm_x64(output: &mut [u8], pe: &PeInfo, rift: &RiftTa
         };
         let mut rva = begin;
         let mut off = func_off;
+        if trace.is_some_and(|(a, b)| begin <= b && end > a) {
+            eprintln!("DISASM func #{i} {begin:#x}-{end:#x}");
+        }
         while rva < end {
             let remaining = (end - rva) as usize;
             let avail_file = output.len().saturating_sub(off);
             if avail_file == 0 {
                 break;
             }
+            if mark(off) & 3 != 0 {
+                rva += 1;
+                off += 1;
+                continue;
+            }
             let window = remaining.min(avail_file).min(15);
             let insn = disasm_amd64(&output[off..off + window]);
             if insn.len == 0 {
                 break; // decode error -- stop this function run
             }
+            if let Some(cut) = (1..insn.len as usize).find(|&k| mark(off + k) & 2 != 0) {
+                rva += cut as i64;
+                off += cut;
+                continue;
+            }
             let len = insn.len as i64;
+            if traced(rva) {
+                eprintln!(
+                    "DISASM {rva:#x} len={} remap={} field={} bytes={:02x?}",
+                    insn.len,
+                    insn.remap,
+                    insn.field_off,
+                    &output[off..off + insn.len as usize]
+                );
+            }
             if insn.remap {
                 let fpos = off + insn.field_off as usize;
                 if fpos + 4 <= output.len() {
@@ -1850,11 +1940,19 @@ mod tests {
         image[0x200] = 0xe8;
         // From next RVA 0x2005, a displacement of -0x2015 reaches 0xfffffff0.
         image[0x201..0x205].copy_from_slice(&(-0x2015i32).to_le_bytes());
+        // Native maps an address below the first entry through the last entry,
+        // so the identity entry at 0 keeps this case about the 32-bit wrap.
         let rift = RiftTable {
-            entries: vec![crate::lzx::rift::RiftEntry {
-                source: 0xffff0000,
-                target: 0xffff0010,
-            }],
+            entries: vec![
+                crate::lzx::rift::RiftEntry {
+                    source: 0,
+                    target: 0,
+                },
+                crate::lzx::rift::RiftEntry {
+                    source: 0xffff0000,
+                    target: 0xffff0010,
+                },
+            ],
         };
         assert_eq!(transform_disasm_x64(&mut image, &pe, &rift), 1);
         assert_eq!(&image[0x201..0x205], &(-0x2005i32).to_le_bytes());

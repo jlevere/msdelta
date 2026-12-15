@@ -5,14 +5,13 @@ use crate::pe::cli::map::CliMapModel;
 use crate::pe::cli::metadata::{
     CliMetadataBitstreamRecord, CliMetadataBitstreamStream, CliMetadataModel, CliStream,
 };
-use crate::pe::cli::schema::{column_width, CliSchemaFlavor, HeapIndexWidths};
+use crate::pe::cli::schema::{column_width, table_schema, CliSchemaFlavor, HeapIndexWidths};
 use crate::{Error, Result};
 
 const CLI_MAP_SOURCE_SENTINEL: i64 = u32::MAX as i64;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CliTableWidthRiftLayout<'a> {
-    pub(crate) flavor: CliSchemaFlavor,
     pub(crate) table_id: u8,
     pub(crate) source_table_file_offset: i64,
     pub(crate) target_table_file_offset: i64,
@@ -189,7 +188,7 @@ fn build_cli4_compression_rift_impl(
         ));
     }
 
-    Ok(build_cli_compression_rift_impl(
+    Ok(build_native_compression_rift(
         source_metadata,
         target_metadata,
         cli_map,
@@ -197,7 +196,14 @@ fn build_cli4_compression_rift_impl(
     ))
 }
 
-fn build_cli_compression_rift_impl(
+/// `CompressionRiftTableCli4::FromCli4Map` (UpdateCompression 0x18005f298) and
+/// classic `CompressionRiftTableCli::FromCliMap` (0x18005eb94): heaps and the
+/// GUID table; a table whose row size and every
+/// column width agree takes the fixed-width map, any other table goes through
+/// `CompressionRiftTableCli4::AddTableMap` (0x18005eedc), which anchors EVERY row
+/// (RID 1 .. count-1, the last row is not anchored) and adds the width holes for
+/// widened/narrowed columns over the same RID range.
+fn build_native_compression_rift(
     source_metadata: &CliMetadataModel,
     target_metadata: &CliMetadataBitstreamRecord,
     cli_map: &CliMapModel,
@@ -206,7 +212,6 @@ fn build_cli_compression_rift_impl(
     if target_metadata.is_empty() {
         return empty_rift();
     }
-
     let mut entries = Vec::new();
     append_cli_heap_compression_rift_entries(
         &mut entries,
@@ -220,7 +225,6 @@ fn build_cli_compression_rift_impl(
         target_metadata.streams.guid,
         &cli_map.guid,
     );
-
     for table_id in 0..64usize {
         let Some(source_table_file_offset) = source_metadata.table_file_offsets[table_id] else {
             continue;
@@ -228,60 +232,119 @@ fn build_cli_compression_rift_impl(
         let Some(target_table_file_offset) = target_metadata.table_file_offsets[table_id] else {
             continue;
         };
-        // Equal total row sizes alone do not establish a fixed layout: one
-        // index can widen while another narrows. Native dispatch also compares
-        // every column width before selecting the fixed-width helper.
-        let same_columns = source_metadata
-            .flavor
-            .table(table_id as u8)
-            .is_some_and(|schema| {
-                schema.columns.iter().all(|column| {
+        let source_rows = source_metadata.row_counts[table_id];
+        if source_rows == 0 || target_metadata.row_counts[table_id] == 0 {
+            continue;
+        }
+        let Some(schema) = source_metadata.flavor.table(table_id as u8) else {
+            continue;
+        };
+        let widths: Vec<(u8, u8)> = schema
+            .columns
+            .iter()
+            .map(|column| {
+                (
                     column_width(
                         column.kind,
                         &source_metadata.row_counts,
                         source_metadata.heap_widths,
-                    ) == column_width(
+                    ),
+                    column_width(
                         column.kind,
                         &target_metadata.row_counts,
                         target_metadata.heap_widths,
-                    )
-                })
-            });
-        let append_rows = if same_columns {
-            append_cli_table_rift_entries
-        } else {
-            append_cli_table_row_breakpoints
-        };
-        append_rows(
-            &mut entries,
-            source_table_file_offset as i64,
-            target_table_file_offset as i64,
-            source_metadata.row_sizes[table_id],
-            target_metadata.row_sizes[table_id],
-            &cli_map.tables[table_id],
-        );
-        if let Some(source_widening_fill_offset) = source_widening_fill_offset {
-            append_cli_table_width_hole_entries(
+                    ),
+                )
+            })
+            .collect();
+        let source_row_size = source_metadata.row_sizes[table_id];
+        let target_row_size = target_metadata.row_sizes[table_id];
+        let table_map = &cli_map.tables[table_id];
+        if source_row_size == target_row_size && widths.iter().all(|(a, b)| a == b) {
+            append_cli_table_rift_entries(
                 &mut entries,
-                CliTableWidthRiftLayout {
-                    flavor: source_metadata.flavor,
-                    table_id: table_id as u8,
-                    source_table_file_offset: source_table_file_offset as i64,
-                    target_table_file_offset: target_table_file_offset as i64,
-                    source_row_count: source_metadata.row_counts[table_id],
-                    source_row_size: source_metadata.row_sizes[table_id],
-                    target_row_size: target_metadata.row_sizes[table_id],
-                    source_row_counts: &source_metadata.row_counts,
-                    target_row_counts: &target_metadata.row_counts,
-                    source_heap_widths: source_metadata.heap_widths,
-                    target_heap_widths: target_metadata.heap_widths,
-                    source_widening_fill_offset,
-                },
-                &cli_map.tables[table_id],
+                source_table_file_offset as i64,
+                target_table_file_offset as i64,
+                source_row_size,
+                target_row_size,
+                table_map,
             );
+            continue;
+        }
+        let src_base = source_table_file_offset as i64;
+        let tgt_base = target_table_file_offset as i64;
+        let (srs, trs) = (i64::from(source_row_size), i64::from(target_row_size));
+        for rid in 1..i64::from(source_rows) {
+            let target_rid = map_cli_table_rid(table_map, rid);
+            entries.push(RiftEntry {
+                source: table_row_file_offset(tgt_base, trs, target_rid),
+                target: table_row_file_offset(src_base, srs, rid),
+            });
+        }
+        let Some(fill) = source_widening_fill_offset else {
+            continue;
+        };
+        let (mut src_col, mut tgt_col) = (0i64, 0i64);
+        for (index, &(sw, tw)) in widths.iter().enumerate() {
+            let following = index + 1 < widths.len();
+            if sw != tw {
+                for rid in 1..i64::from(source_rows) {
+                    let target_rid = map_cli_table_rid(table_map, rid);
+                    let t = table_row_file_offset(tgt_base, trs, target_rid).wrapping_add(tgt_col);
+                    let s_ = table_row_file_offset(src_base, srs, rid).wrapping_add(src_col);
+                    if sw < tw {
+                        entries.push(RiftEntry {
+                            source: t.wrapping_add(2),
+                            target: fill,
+                        });
+                        if following {
+                            entries.push(RiftEntry {
+                                source: t.wrapping_add(4),
+                                target: s_.wrapping_add(2),
+                            });
+                        }
+                    } else if following {
+                        entries.push(RiftEntry {
+                            source: t.wrapping_add(2),
+                            target: s_.wrapping_add(4),
+                        });
+                    }
+                }
+            }
+            src_col = src_col.wrapping_add(i64::from(sw));
+            tgt_col = tgt_col.wrapping_add(i64::from(tw));
         }
     }
     sorted_rift(entries)
+}
+
+fn build_cli_compression_rift_impl(
+    source_metadata: &CliMetadataModel,
+    target_metadata: &CliMetadataBitstreamRecord,
+    cli_map: &CliMapModel,
+    source_widening_fill_offset: Option<i64>,
+) -> RiftTable {
+    // Genuine classic `CliMetadata` clears itself when its layout check fails;
+    // `FromCliMap` then sees empty source metadata and adds nothing.
+    if !source_metadata.native_classic_layout_is_valid() {
+        return empty_rift();
+    }
+    // Classic `CompressionRiftTableCli::FromCliMap` (0x18005eb94) and its
+    // `AddTableMap` (0x18005e5d4) have the same structure as the CLI4 pair, only
+    // with the classic schema table; the KB5137006 fixture 1410 (CustomAttribute
+    // 8 -> 6 bytes) needs the per-row anchors.
+    // The classic schema sizes GenericParam with its fifth column on both sides, so 0x2b/0x2c
+    // sit one coded index per GenericParam row later: in the target record (KB5127690
+    // system.diagnostics.tracing.dll, windowsformsintegration.dll) and in a source that still
+    // passes the layout check with enough slack in `#~` (KB5127690 smdiagnostics.dll,
+    // smsvchost.exe: one GenericParam row, four spare bytes). The source model already carries
+    // that layout (`CliSchemaFlavor::Classic`).
+    build_native_compression_rift(
+        source_metadata,
+        target_metadata,
+        cli_map,
+        source_widening_fill_offset,
+    )
 }
 
 fn append_cli_heap_compression_rift_entries(
@@ -344,7 +407,25 @@ fn append_cli_heap_rift_entries(
         return;
     }
 
-    for entry in &heap_map.entries {
+    // Genuine CompressionRiftTableCli::AddHeapMap (UpdateCompression 0x18005e3e4)
+    // anchors the heap start with the displacement of the entry before the first
+    // positive source (the LAST entry when every source is positive), then adds
+    // the entries from that first positive source on.
+    let first_positive = heap_map
+        .entries
+        .iter()
+        .position(|entry| entry.source > 0)
+        .unwrap_or(heap_map.entries.len());
+    let anchor = heap_map.entries[if first_positive == 0 {
+        heap_map.entries.len() - 1
+    } else {
+        first_positive - 1
+    }];
+    entries.push(RiftEntry {
+        source: target_heap_file_offset.wrapping_add(anchor.target.wrapping_sub(anchor.source)),
+        target: source_heap_file_offset,
+    });
+    for entry in &heap_map.entries[first_positive..] {
         if entry.source > CLI_MAP_SOURCE_SENTINEL {
             break;
         }
@@ -498,7 +579,7 @@ fn append_cli_table_width_hole_entries(
         return;
     }
 
-    let Some(schema) = layout.flavor.table(layout.table_id) else {
+    let Some(schema) = table_schema(layout.table_id) else {
         return;
     };
 
@@ -941,7 +1022,6 @@ mod tests {
 
         let table = build_cli_table_width_hole_rift(
             CliTableWidthRiftLayout {
-                flavor: CliSchemaFlavor::Classic,
                 table_id: 0x02,
                 source_table_file_offset: 0x1000,
                 target_table_file_offset: 0x3000,
@@ -983,7 +1063,6 @@ mod tests {
 
         let table = build_cli_table_width_hole_rift(
             CliTableWidthRiftLayout {
-                flavor: CliSchemaFlavor::Classic,
                 table_id: 0x02,
                 source_table_file_offset: 0x1000,
                 target_table_file_offset: 0x3000,
@@ -1015,7 +1094,6 @@ mod tests {
 
         let table = build_cli_table_width_hole_rift(
             CliTableWidthRiftLayout {
-                flavor: CliSchemaFlavor::Classic,
                 table_id: 0x02,
                 source_table_file_offset: 0x1000,
                 target_table_file_offset: 0x3000,
@@ -1047,7 +1125,6 @@ mod tests {
 
         let table = build_cli_table_width_hole_rift(
             CliTableWidthRiftLayout {
-                flavor: CliSchemaFlavor::Classic,
                 table_id: 0x02,
                 source_table_file_offset: 0x1000,
                 target_table_file_offset: 0x3000,
@@ -1138,6 +1215,7 @@ mod tests {
                 (0x6520, 0x5410),
                 (0x6600, 0x5500),
                 (0x6618, 0x550a),
+                (0x6624, 0x5514),
             ]
         );
     }
@@ -1175,11 +1253,11 @@ mod tests {
         assert_eq!(
             pairs(&table),
             vec![
+                // Native AddTableMap anchors RIDs 1 .. count-1: the last row
+                // gets neither a row anchor nor width-hole entries.
                 (0x6600, 0x5500),
                 (0x660c, 0x9900),
                 (0x660e, 0x550c),
-                (0x661c, 0x9900),
-                (0x661e, 0x551a),
             ]
         );
     }
@@ -1190,7 +1268,7 @@ mod tests {
         let mut source_metadata = source_metadata_model();
         source_metadata.heap_widths = heap_widths;
         source_metadata.valid_table_mask = 1 << 0x02;
-        source_metadata.row_counts[0x02] = 1;
+        source_metadata.row_counts[0x02] = 2;
         source_metadata.row_sizes[0x02] =
             row_size(0x02, &source_metadata.row_counts, heap_widths).unwrap() as u32;
         source_metadata.table_file_offsets[0x02] = Some(0x5500);
@@ -1201,7 +1279,7 @@ mod tests {
         target_metadata.streams.blob.size = 0;
         target_metadata.heap_widths = heap_widths;
         target_metadata.valid_table_mask = (1 << 0x02) | (1 << 0x04);
-        target_metadata.row_counts[0x02] = 1;
+        target_metadata.row_counts[0x02] = 2;
         target_metadata.row_counts[0x04] = 1 << 16;
         target_metadata.row_sizes[0x02] =
             row_size(0x02, &target_metadata.row_counts, heap_widths).unwrap() as u32;
@@ -1427,6 +1505,9 @@ mod tests {
                 (0x6520, 0x5410),
                 (0x6600, 0x5500),
                 (0x6618, 0x550a),
+                // Genuine CompressionRiftTableCli4::AddTableMap anchors every row
+                // of a re-laid-out table (RID 1 .. count-1), not only map breakpoints.
+                (0x6624, 0x5514),
             ]
         );
     }
@@ -1462,10 +1543,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(
-            pairs(&table),
-            vec![(0x6600, 0x5500), (0x660c, 1), (0x660e, 0x550c)]
-        );
+        // A one-row table gets no row anchor and no width holes: genuine
+        // CompressionRiftTableCli4::AddTableMap covers RID 1 .. count-1 only
+        // (26H2 LCU oracle, 30/30 managed cases byte-exact).
+        assert_eq!(pairs(&table), Vec::<(i64, i64)>::new());
     }
 
     #[test]
@@ -1520,10 +1601,12 @@ mod tests {
                     size: 0x60,
                 }),
                 guid: None,
+                // Large enough for the synthetic tables: genuine classic
+                // CliMetadata rejects (and clears) layouts that overflow `#~`.
                 tables: CliStream {
                     metadata_offset: 0,
                     file_offset: 0x4000,
-                    size: 24,
+                    size: 0x1000,
                 },
             },
             heap_widths: HeapIndexWidths {
@@ -1580,6 +1663,35 @@ mod tests {
             row_sizes: [0; 64],
             table_file_offsets: [None; 64],
         }
+    }
+
+    #[test]
+    fn classic_rift_is_empty_when_native_layout_check_fails() {
+        // GenericParam rows sized with the classic five-column schema overflow `#~`.
+        let mut source_metadata = source_metadata_with_tables();
+        source_metadata.valid_table_mask |= 1 << 0x2a;
+        source_metadata.row_counts[0x2a] = 3;
+        // TypeDef 4 x 14 (narrow) + GenericParam 3 x 8 (ECMA) exactly fills the stream.
+        let ecma_end = 0x18 + 4 * 2 + 4 * 14 + 3 * 8;
+        source_metadata.streams.tables.size = ecma_end;
+        assert!(!source_metadata.native_classic_layout_is_valid());
+        let table = build_cli_compression_rift(
+            &source_metadata,
+            &target_metadata_with_tables(),
+            &CliMapModel::default(),
+        );
+        assert!(table.entries.is_empty());
+
+        // With two bytes of slack per GenericParam row the native check passes.
+        source_metadata.streams.tables.size = ecma_end + 3 * 2;
+        assert!(source_metadata.native_classic_layout_is_valid());
+    }
+
+    #[test]
+    fn classic_layout_check_rejects_truncated_row_count_array() {
+        let mut source_metadata = source_metadata_with_tables();
+        source_metadata.streams.tables.size = 0x18;
+        assert!(!source_metadata.native_classic_layout_is_valid());
     }
 
     fn source_metadata_with_tables() -> CliMetadataModel {

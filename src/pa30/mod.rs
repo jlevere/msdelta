@@ -18,6 +18,7 @@ mod native_reverse_header_tests;
 pub(crate) mod pipeline_tests;
 pub(crate) mod preprocess;
 pub(crate) mod reverse;
+pub mod reverse_create;
 pub(crate) mod signature;
 
 pub use encode::{
@@ -31,7 +32,7 @@ pub use signature::{
 use header::PA19_MAGIC;
 #[cfg(test)]
 use pipeline_tests::{record_buffer, record_rift};
-use preprocess::{apply_pe_timestamp_fixup, parse_pe_preprocess};
+use preprocess::parse_pe_preprocess;
 use signature::hex_str;
 
 use crate::{Error, Result};
@@ -78,6 +79,23 @@ pub fn apply(reference: &[u8], delta: &[u8]) -> Result<Vec<u8>> {
     apply_impl(reference, delta, true)
 }
 
+/// Debug aid: with `MSDELTA_STAGE_DIR` set, apply writes its stage buffers there.
+/// Largest target an apply accepts. WinSxS payloads reach ~135 MB (LCU 26H2), so
+/// the old 64 MB cap rejected real servicing files; 1 GiB still bounds memory.
+pub(crate) const MAX_TARGET_SIZE: usize = 1024 * 1024 * 1024;
+
+fn stage_dump(name: &str, bytes: &[u8]) {
+    if let Some(dir) = std::env::var_os("MSDELTA_STAGE_DIR") {
+        let _ = std::fs::write(std::path::Path::new(&dir).join(name), bytes);
+    }
+}
+
+/// Like [`apply`], but returns the reconstructed bytes even when they fail the embedded target hash
+/// (for locating where a decode diverges).
+pub fn apply_unverified(reference: &[u8], delta: &[u8]) -> Result<Vec<u8>> {
+    apply_impl(reference, delta, false)
+}
+
 /// Apply core with an optional target-hash check. `verify = false` returns the
 /// reconstructed bytes even when they fail the embedded hash -- used by the
 /// coverage harness to inspect *where* a decode diverges.
@@ -91,9 +109,8 @@ pub(crate) fn apply_impl(reference: &[u8], delta: &[u8], verify: bool) -> Result
     record_buffer("Apply", "before", reference, None);
     let target_size = parsed.header.target_size as usize;
 
-    const MAX_TARGET_SIZE: usize = 64 * 1024 * 1024;
     if target_size > MAX_TARGET_SIZE {
-        return Err(Error::Malformed("target size exceeds 256 MB limit"));
+        return Err(Error::Malformed("target size exceeds 1 GiB limit"));
     }
 
     // Reverse delta: reconstruct the source from the reference (which is the
@@ -135,21 +152,30 @@ pub(crate) fn apply_impl(reference: &[u8], delta: &[u8], verify: bool) -> Result
                 parsed.header.file_type,
             )));
         };
-        if branch == crate::pe::transform::ManagedBranch::Cli4 {
-            return Err(Error::Unsupported(unsupported_managed_transform(
-                parsed.header.file_type,
-            )));
-        }
         Some(branch)
     } else {
         None
     };
 
     let pp = if has_pe_preprocess {
-        let pp = parse_pe_preprocess(&parsed.preprocess)?;
-        // Belt-and-suspenders: some managed deltas carry CLI metadata/map state
-        // in the preprocess without a CLR header surviving in the reference.
-        if managed_branch.is_none() && pp.has_managed_cli_state() {
+        let pp = if managed_branch == Some(crate::pe::transform::ManagedBranch::Cli4) {
+            preprocess::parse_cli4_pe_preprocess(&parsed.preprocess)?
+        } else {
+            parse_pe_preprocess(&parsed.preprocess)?
+        };
+        // Some managed deltas carry CLI metadata/map state in the preprocess
+        // although the reference has no CLR header (the basis is another,
+        // unmanaged file). Genuine PreProcessPEForApply picks the CLI flavor by
+        // file type (0x18003c9ec) and builds the source CliMetadata from the
+        // reference's CLR header; without one it stays empty, so there is no CLI
+        // compression rift and the CLI source stages do nothing (lean11 #13,
+        // KB5137006 fixture 1048). That is exactly the classic path with no
+        // source metadata. The CLI4 preprocess has its own bitstream layout, so
+        // that case stays unsupported until a fixture shows it.
+        let classic_by_file_type =
+            crate::pe::transform::managed_branch_for_file_type(parsed.header.file_type)
+                == Some(crate::pe::transform::ManagedBranch::ClassicCli);
+        if managed_branch.is_none() && pp.has_managed_cli_state() && !classic_by_file_type {
             return Err(Error::Unsupported(unsupported_managed_transform(
                 parsed.header.file_type,
             )));
@@ -166,54 +192,101 @@ pub(crate) fn apply_impl(reference: &[u8], delta: &[u8], verify: bool) -> Result
     let pe_ref;
     let decode_ref: &[u8] = if let Some(pp) = &pp {
         let mut r = reference.to_vec();
+        let source_metadata = match managed_branch {
+            Some(crate::pe::transform::ManagedBranch::ClassicCli) => {
+                Some(crate::pe::cli::metadata::parse_native_classic_source_metadata(&r)?)
+            }
+            Some(crate::pe::transform::ManagedBranch::Cli4) => {
+                Some(crate::pe::cli::metadata::parse_cli_metadata_from_pe(
+                    &r,
+                    crate::pe::cli::schema::CliSchemaFlavor::Cli4,
+                )?)
+            }
+            None => None,
+        };
         // Build T(source): transform the reference exactly as genuine
         // PreProcessPEForApply does before the LZX copy stage, so copies land
         // bit-identical. PE and classic CLI stages run together in native
         // order, gated by transform flags and architecture.
-        let classic_cli = managed_branch == Some(crate::pe::transform::ManagedBranch::ClassicCli);
-        let source_metadata = match crate::pe::parse::PeInfo::parse_lenient(&r) {
-            Ok(src_pe) => {
-                let metadata = if classic_cli {
-                    crate::pe::cli::metadata::source_cli_metadata_from_pe_info(
-                        &r,
-                        &src_pe,
-                        crate::pe::cli::schema::CliSchemaFlavor::Classic,
-                    )?
-                } else {
-                    None
-                };
-                crate::pe::transform::build_transformed_source_with_cli(
-                    &mut r,
-                    &src_pe,
-                    &pp.preprocess_rift,
-                    parsed.header.flags as u64,
-                    pp.target_info.image_base,
-                    pp.target_info.time_date_stamp,
-                    metadata
-                        .as_ref()
-                        .map(|metadata| crate::pe::atom::ClassicCliSource {
-                            metadata,
-                            map: &pp.cli_map,
-                        }),
-                );
-                metadata
-            }
-            Err(error) if classic_cli => return Err(error),
-            Err(_) => None,
-        };
+        if let Ok(src_pe) = crate::pe::parse::PeInfo::parse_lenient(&r) {
+            crate::pe::transform::build_transformed_source_with_cli(
+                &mut r,
+                &src_pe,
+                &pp.preprocess_rift,
+                parsed.header.flags as u64,
+                pp.target_info.image_base,
+                pp.target_info.time_date_stamp,
+                source_metadata
+                    .as_ref()
+                    .map(|metadata| crate::pe::atom::ClassicCliSource {
+                        metadata,
+                        map: &pp.cli_map,
+                    }),
+            );
+        }
         let cli_rift = if let Some(metadata) = &source_metadata {
-            crate::pe::cli::rift::build_cli_compression_rift_from_transformed_source(
-                metadata,
-                &pp.target_info.target_metadata,
-                &pp.cli_map,
-                &r,
-            )
+            if metadata.flavor == crate::pe::cli::schema::CliSchemaFlavor::Cli4 {
+                crate::pe::cli::rift::build_cli4_compression_rift_from_transformed_source(
+                    metadata,
+                    &pp.target_info.target_metadata,
+                    &pp.cli_map,
+                    &r,
+                )?
+            } else {
+                crate::pe::cli::rift::build_cli_compression_rift_from_transformed_source(
+                    metadata,
+                    &pp.target_info.target_metadata,
+                    &pp.cli_map,
+                    &r,
+                )
+            }
         } else {
             crate::lzx::rift::RiftTable {
                 entries: Vec::new(),
             }
         };
         caller_rift = Some(build_pe_copy_rift_with_cli_rift(reference, pp, &cli_rift));
+        if std::env::var_os("MSDELTA_STAGE_DIR").is_some() {
+            let fmt = |t: &crate::lzx::rift::RiftTable| {
+                t.entries
+                    .iter()
+                    .map(|e| format!("{:#x} {:#x}\n", e.source, e.target))
+                    .collect::<String>()
+            };
+            stage_dump("cli-rift.txt", fmt(&cli_rift).as_bytes());
+            stage_dump(
+                "caller-rift.txt",
+                fmt(caller_rift.as_ref().unwrap()).as_bytes(),
+            );
+            if let Some(m) = &source_metadata {
+                let mut x = format!(
+                    "source metadata off {:#x} size {:#x} streams {:?} heap widths {:?}\n",
+                    m.metadata_file_offset, m.metadata_size, m.streams, m.heap_widths
+                );
+                for t in 0..64 {
+                    if m.row_counts[t] != 0 {
+                        x.push_str(&format!(
+                            "table {t:#04x}: {} rows x {} @ {:?}\n",
+                            m.row_counts[t], m.row_sizes[t], m.table_file_offsets[t]
+                        ));
+                    }
+                }
+                let tm = &pp.target_info.target_metadata;
+                x.push_str(&format!(
+                    "target metadata off {:#x} size {:#x} streams {:?} heap widths {:?}\n",
+                    tm.metadata_file_offset, tm.metadata_size, tm.streams, tm.heap_widths
+                ));
+                for t in 0..64 {
+                    if tm.row_counts[t] != 0 {
+                        x.push_str(&format!(
+                            "table {t:#04x}: {} rows x {} @ {:?}\n",
+                            tm.row_counts[t], tm.row_sizes[t], tm.table_file_offsets[t]
+                        ));
+                    }
+                }
+                stage_dump("metadata.txt", x.as_bytes());
+            }
+        }
         #[cfg(test)]
         {
             record_rift("CliRift", "after", &cli_rift);
@@ -226,6 +299,7 @@ pub(crate) fn apply_impl(reference: &[u8], delta: &[u8], verify: bool) -> Result
     };
     #[cfg(test)]
     record_buffer("TransformedSource", "after", decode_ref, None);
+    stage_dump("1-transformed-source", decode_ref);
 
     // Discriminate the patch codec by its actual leading bytes, not by
     // file_type_set: genuine reverse deltas (ApplyDeltaGetReverseB) carry
@@ -238,34 +312,95 @@ pub(crate) fn apply_impl(reference: &[u8], delta: &[u8], verify: bool) -> Result
     record_buffer("Decompress", "before", decode_ref, None);
     let mut output = if is_lzms {
         let decompressed = lzms::decompress_compression_api(&parsed.patch_data)?;
+        stage_dump("bsdiff-payload", &decompressed);
         // An LZMS Compression-API container in a PA3x delta normally holds the
         // target image directly: RAW/baseless content compressed whole, so the
         // container's uncompressed_total equals target_size and the decompressed
         // bytes ARE the target -- there is no bsdiff layer to replay. Only when
         // the payload differs in length from the target do we fall back to
         // treating it as a bsdiff patch stream against the reference.
-        if decompressed.len() == target_size {
+        //
+        // Genuine BsDiffCompressor::ApplyPatch only takes the payload verbatim
+        // when the source is empty; otherwise it runs bspatch against the
+        // PREPROCESSED source (the buffer PreProcessForApply returns), not the
+        // raw reference. Using the raw reference leaves every byte the PE
+        // transforms rewrite (CheckSum, .idata characteristics, image base, ...)
+        // offset by the difference between the raw and transformed source.
+        if decode_ref.is_empty() {
+            if decompressed.len() != target_size {
+                return Err(Error::Malformed("baseless LZMS payload size mismatch"));
+            }
             decompressed
         } else {
-            crate::bsdiff::bspatch(reference, target_size, &decompressed)?
+            crate::bsdiff::bspatch(decode_ref, target_size, &decompressed)?
         }
     } else {
-        crate::lzx::decompress_with_rift(
-            decode_ref,
-            &parsed.patch_data,
-            target_size,
-            caller_rift.as_ref(),
-        )?
+        if std::env::var_os("MSDELTA_STAGE_DIR").is_some() {
+            let (out, src) = crate::lzx::decompress_with_copy_source(
+                decode_ref,
+                &parsed.patch_data,
+                target_size,
+                caller_rift.as_ref(),
+            )?;
+            let bytes: Vec<u8> = src.iter().flat_map(|v| v.to_le_bytes()).collect();
+            stage_dump("copy-src", &bytes);
+            out
+        } else {
+            crate::lzx::decompress_with_rift(
+                decode_ref,
+                &parsed.patch_data,
+                target_size,
+                caller_rift.as_ref(),
+            )?
+        }
     };
     #[cfg(test)]
     record_buffer("Decompress", "after", &output, None);
 
+    stage_dump("2-decoded", &output);
+    if let Some(pp) = pp
+        .as_ref()
+        .filter(|_| std::env::var_os("MSDELTA_STAGE_DIR").is_some())
+    {
+        stage_dump(
+            "target-info.txt",
+            format!(
+                "image_base={:#x}\ntime_date_stamp={:#x}\nchecksum={:#x}\nflags={:#x}\nfile_type={:#x}\npreprocess_rift={:?}\n",
+                pp.target_info.image_base, pp.target_info.time_date_stamp, pp.target_info.checksum, parsed.header.flags, parsed.header.file_type, pp.preprocess_rift.entries
+            )
+            .as_bytes(),
+        );
+        let mut cm = String::new();
+        for (t, r) in pp.cli_map.tables.iter().enumerate() {
+            if !r.entries.is_empty() {
+                cm.push_str(&format!("table {t:#04x}: {:?}\n", r.entries));
+            }
+        }
+        for (n, r) in [
+            ("strings", &pp.cli_map.strings),
+            ("us", &pp.cli_map.user_strings),
+            ("blob", &pp.cli_map.blob),
+            ("guid", &pp.cli_map.guid),
+        ] {
+            if !r.entries.is_empty() {
+                cm.push_str(&format!(
+                    "{n}: {} entries: {:?}\n",
+                    r.entries.len(),
+                    r.entries
+                        .iter()
+                        .map(|e| (e.source, e.target))
+                        .collect::<Vec<_>>()
+                ));
+            }
+        }
+        stage_dump("cli-map.txt", cm.as_bytes());
+    }
     if let Some(pp) = &pp {
-        #[cfg(test)]
-        record_buffer("PeTargetFixup", "before", &output, None);
-        apply_pe_timestamp_fixup(reference, pp, &mut output)?;
-        #[cfg(test)]
-        record_buffer("PeTargetFixup", "after", &output, None);
+        // No timestamp rewrite after decoding: genuine ApplyForward runs PreProcessForApply ->
+        // ApplyPseudoLzx -> VerifyChecksum -> E8x86::PostProcess and nothing else. The target
+        // timestamp reaches the output through T(source); a rewrite of every source-timestamp
+        // word also hit data that only looks like one (KB5127690 addinprocess32.exe, .text).
+        let _ = (reference, pp);
         // AMD64 DisasmX64 + PdataX64 now run as SOURCE transforms in
         // build_transformed_source (decode_ref = T(source)), mirroring genuine
         // PreProcessPEForApply -- so they are no longer post-decode passes here.
@@ -286,6 +421,7 @@ pub(crate) fn apply_impl(reference: &[u8], delta: &[u8], verify: bool) -> Result
     }
     #[cfg(test)]
     record_buffer("Apply", "after", &output, None);
+    stage_dump("3-output", &output);
 
     if verify && parsed.header.hash_alg_id != 0 && !parsed.header.target_hash.is_empty() {
         let computed = get_signature(&output, parsed.header.hash_alg_id as u32)?;
@@ -494,15 +630,13 @@ mod tests {
     }
 
     #[test]
-    fn apply_rejects_cli4_managed_file_types() {
+    fn apply_cli4_managed_file_types_never_return_a_wrong_target() {
         let case = managed_native_corpus_dir().join("cli-const-string");
         let source = std::fs::read(case.join("source.dll")).unwrap();
         let original = std::fs::read(case.join("delta.pa30")).unwrap();
         let parsed = parse(&original).unwrap();
-        assert_eq!(
-            apply(&source, &original).unwrap(),
-            std::fs::read(case.join("target.dll")).unwrap()
-        );
+        let target = std::fs::read(case.join("target.dll")).unwrap();
+        assert_eq!(apply(&source, &original).unwrap(), target);
 
         for file_type in [0x10, 0x20, 0x40, 0x80] {
             let mut writer = crate::bitstream::BitWriter::new();
@@ -516,9 +650,11 @@ mod tests {
             writer.write_buffer(&parsed.patch_data);
             let mut delta = original[..header::BITSTREAM_OFFSET].to_vec();
             delta.extend(writer.finish());
-            assert!(
-                matches!(apply(&source, &delta), Err(Error::Unsupported(reason)) if reason.contains("CLI4"))
-            );
+            // CLI4 transforms are supported. On a classic source they either fail
+            // (layout check, target hash) or yield the hash-verified target.
+            if let Ok(output) = apply(&source, &delta) {
+                assert_eq!(output, target);
+            }
         }
     }
 
